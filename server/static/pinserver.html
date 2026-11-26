@@ -80,6 +80,8 @@
             <span id="ps-count" class="ps-tab-count"></span></button>
           <button type="button" role="tab" id="ps-tab-messages" aria-controls="ps-panel-messages" aria-selected="false" tabindex="-1">Messages
             <span id="ps-msg-count" class="ps-tab-count"></span></button>
+          <button type="button" role="tab" id="ps-tab-crack" aria-controls="ps-panel-crack" aria-selected="false" tabindex="-1">Crack the PIN
+            <span id="ps-crack-count" class="ps-tab-count"></span></button>
         </div>
         <span class="ps-tools">
           <span id="ps-status" class="muted small"></span>
@@ -117,6 +119,30 @@
         <div id="ps-msgs" class="ps-msgs" role="log" aria-live="off"></div>
         <p id="ps-msg-empty" class="muted" hidden>No messages yet. They appear when a Jade sets or checks its PIN with this
           pinserver.</p>
+      </div>
+      <div id="ps-panel-crack" role="tabpanel" aria-labelledby="ps-tab-crack" hidden>
+        <p class="muted small">Each record stores <code>sha256(PIN&nbsp;secret)</code>. Jade salts the PIN with a
+          secret <em>per-device</em> key before hashing, so the PIN can only be recovered with that key — which never
+          leaves a real Jade. On this emulator the key can be read from the device's NVS, so a table of all
+          <b>1,000,000</b> six-digit PINs reverses the hash:
+          <code>sha256(hmac(hmac(unit&nbsp;key, 0), digits))</code>. Each new record is cracked automatically and the
+          result is remembered.</p>
+        <div class="fd-toolbar ps-crack-tools">
+          <button type="button" id="ps-crack-example" title="Set a PIN on the pinserver using this emulator's current key, so it can be cracked below">Create example</button>
+          <span class="spacer"></span>
+          <span id="ps-crack-meta" class="muted small"></span>
+        </div>
+        <p id="ps-crack-hint" class="muted small" hidden></p>
+        <div class="ps-table-wrap">
+          <table class="ps-table ps-crack-table">
+            <thead><tr>
+              <th scope="col">Record</th>
+              <th scope="col">Recovered PIN</th>
+            </tr></thead>
+            <tbody id="ps-crack-rows"></tbody>
+          </table>
+        </div>
+        <p id="ps-crack-empty" class="muted" hidden>No PIN records to reverse.</p>
       </div>
     </section>
   </div>

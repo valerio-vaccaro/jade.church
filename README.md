@@ -307,6 +307,18 @@ PIN-secret hash and stored key. **Allow 3 more tries** resets the wrong-PIN coun
 **Delete** removes the record, so that Jade can no longer unlock with its PIN. Records
 written before logging started stay encrypted until their Jade makes its next request.
 
+The **Messages** tab shows every request and reply, each both encrypted (as sent) and
+decrypted (as the server reads it with the public test key). The **Crack the PIN** tab
+reverses each record's `sha256(PIN secret)` back to its six-digit PIN with a table of all
+1,000,000 PINs. The firmware salts the PIN with a secret per-device key before hashing, so
+the PIN can only be recovered with that key — which never leaves a real Jade. On the
+emulator the key is read from its NVS, so the table matches: it recovers the PIN of any
+record *this* unit made. Each new record is cracked automatically and the result
+remembered; **Create example** sets a PIN with the emulator's current key so you can watch
+it get cracked. A Jade regenerates its PIN key when its wallet is re-initialised or the
+pinserver reconfigured, which orphans earlier records (shown as "made with a different
+device key").
+
 What is not covered, and why:
 - The `test_pin_actions.py` tests that set a PIN use `debug_set_pin`, which only CI
   builds have. On the interactive build the PIN must be typed on the device, and

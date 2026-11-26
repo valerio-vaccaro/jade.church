@@ -274,10 +274,11 @@
     renderRecords();
     renderQr();
     loadMessages();
+    autoCrack();            // crack a newly-set PIN automatically, and remember the result
   }
 
   // ---- tabs ----
-  const TABS = ['records', 'messages'];
+  const TABS = ['records', 'messages', 'crack'];
   function selectTab(name, focus) {
     for (const t of TABS) {
       const on = t === name;
@@ -289,6 +290,7 @@
     }
     history.replaceState(null, '', name === 'records' ? location.pathname : `#${name}`);
     if (name === 'messages') { loadMessages(); scrollMessages(); }
+    if (name === 'crack') autoCrack();
   }
   TABS.forEach((t, i) => {
     const tab = $(`ps-tab-${t}`);
@@ -299,6 +301,99 @@
     };
   });
   const messagesShown = () => !$('ps-panel-messages').hidden;
+
+  // ---- crack the PIN ----
+  let crackData = null;        // last /api/pinserver/crack reply
+  let cracking = false;
+  let crackSig = null;         // the crackable records last sent to the cracker
+
+  // The set of records worth cracking (decrypted, so they carry a hash). When it changes, a new
+  // record has appeared and we crack again; otherwise the memorized result stands.
+  const crackableSig = () => (info ? info.records : []).filter((r) => r.hash_pin_secret)
+    .map((r) => r.hash_pin_secret).sort().join(',');
+
+  function pinCell(pin, reason) {
+    if (pin) return el('span', { className: 'ps-pin-found', title: 'recovered from the rainbow table' }, pin);
+    const box = el('span', {}, el('span', { className: 'muted' }, 'unknown'));
+    if (reason) box.append(el('span', { className: 'ps-pin-why muted' }, ` · ${reason}`));
+    return box;
+  }
+
+  function renderCrack() {
+    const rows = $('ps-crack-rows');
+    rows.replaceChildren();
+    const meta = $('ps-crack-meta');
+    if (!crackData) {
+      $('ps-crack-empty').hidden = true;
+      $('ps-crack-count').textContent = '';
+      $('ps-crack-hint').hidden = true;
+      meta.textContent = cracking ? 'Cracking 1,000,000 PINs…' : '';
+      return;
+    }
+    const recs = crackData.results;
+    $('ps-crack-empty').hidden = recs.length > 0 || crackData.device_key;   // hint covers the device-key case
+    const got = recs.filter((r) => r.pin).length;
+    $('ps-crack-count').textContent = got ? String(got) : '';
+    $('ps-crack-count').title = `${got} PIN${got === 1 ? '' : 's'} recovered`;
+    for (const r of recs) {
+      rows.append(el('tr', {},
+        el('td', { className: 'mono', title: r.id }, r.id.slice(0, 12) + '…'),
+        el('td', {}, pinCell(r.pin, r.pin ? null : r.reason))));
+    }
+    const n = crackData.pin_space.toLocaleString();
+    const how = cracking ? 'cracking…' : crackData.computed ? `built in ${crackData.elapsed.toFixed(1)} s` : 'from memory';
+    const dev = crackData.device_key
+      ? `device key ${crackData.device_pubkey ? crackData.device_pubkey.slice(0, 16) + '…' : 'loaded'}`
+      : 'no device key — set up a wallet on the emulator first';
+    meta.textContent = `${n} PINs · ${how} · ${dev}`;
+    const hint = $('ps-crack-hint');
+    if (!got && crackData.device_key && recs.length) {
+      hint.textContent = 'None of these records were made by this emulator’s current key, so the table can’t reverse them (a Jade regenerates its PIN key when its wallet is re-initialised or the pinserver reconfigured). Click “Create example” to set one with the current key and watch it come back.';
+      hint.hidden = false;
+    } else if (!recs.length && crackData.device_key) {
+      hint.textContent = 'No records yet. Click “Create example” to set a PIN with this emulator’s key, then watch it get cracked.';
+      hint.hidden = false;
+    } else {
+      hint.hidden = true;
+    }
+  }
+
+  async function runCrack() {
+    if (cracking) return;
+    cracking = true;
+    crackSig = crackableSig();
+    renderCrack();                                   // show the "cracking…" state
+    try {
+      crackData = await api('/api/pinserver/crack', {});
+    } catch (e) {
+      crackData = null;
+      crackSig = null;
+      toast(e.message, true);
+    } finally {
+      cracking = false;
+      renderCrack();
+    }
+  }
+
+  // Crack automatically whenever the set of crackable records changes (a new PIN was set).
+  function autoCrack() {
+    if (!cracking && crackableSig() !== crackSig) runCrack();
+  }
+
+  async function makeExample() {
+    if (cracking) return;
+    const btn = $('ps-crack-example');
+    btn.disabled = true;
+    try {
+      const j = await api('/api/pinserver/example', {});
+      toast(`Example set: PIN ${j.pin} — now cracking it`);
+      await refresh();                                // picks up the new record, then autoCrack runs
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
 
   // ---- messages ----
   const LABELS = {
@@ -393,10 +488,12 @@
   for (const id of ['ps-scheme', 'ps-host', 'ps-port', 'ps-urlb', 'ps-pubkey']) $(id).addEventListener('input', renderQr);
   document.querySelectorAll('input[name="ps-mode"]').forEach((r) => r.addEventListener('change', renderQr));
   $('ps-refresh').onclick = refresh;
+  $('ps-crack-example').onclick = makeExample;
   $('ps-copy-ur').onclick = () => navigator.clipboard.writeText($('ps-ur').textContent).then(() => toast('Copied'), () => toast('Copy failed', true));
   renderQr();
   refresh();
   if (location.hash === '#messages') selectTab('messages');
+  if (location.hash === '#crack') selectTab('crack');
   setInterval(() => { if (!document.hidden && !busy) refresh(); }, 5000);
   setInterval(() => { if (!document.hidden && messagesShown()) loadMessages(); }, 2000);
 })();

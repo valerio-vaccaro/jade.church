@@ -15,13 +15,19 @@ with that, the record can be decrypted and its wrong PIN counter reset.
 This works only because the test server's private key is public (jade/server_private_key.key).
 Never point this at a real pinserver's data.
 """
+import hashlib
+import hmac
 import json
 import os
 import re
 import struct
+import time
 
 MAX_WRONG = 3            # pindb deletes the record on the third wrong PIN
 ID_RE = re.compile(r'^[0-9a-f]{64}$')
+
+PIN_DIGITS = 6                           # Jade PINs are 6 digits (ui.h DIGIT_ENTRY_SIZE)
+PIN_SPACE = 10 ** PIN_DIGITS             # 000000 .. 999999
 
 
 class RecordError(Exception):
@@ -226,3 +232,167 @@ def clear_messages(folder):
         path = os.path.join(folder, name)
         if os.path.isfile(path):
             open(path, 'w').close()
+
+
+# --- Crack the PIN: reverse a record's sha256(pin_secret) back to the 6-digit PIN ------------
+#
+# A record stores hash_pin_secret = sha256(pin_secret). The Jade firmware does not use the PIN
+# digits directly: it salts them with a random, per-device private key before hashing
+# (jade/main/process/pinclient.c get_pin_secret):
+#
+#     hmac_key   = hmac_sha256(unit_privatekey, 0x00)
+#     pin_secret = hmac_sha256(hmac_key, <digit values>)      # e.g. "012345" -> 00 01 02 03 04 05
+#     record      = ... sha256(pin_secret) ...
+#
+# So the PIN can only be recovered with that unit key -- which is the whole point of the salt, and
+# why a real Jade (which never hands the key out) is safe. The emulator keeps its key in NVS
+# (namespace "PIN", key "privatekey"), which we can read because this is the *test* setup, so a
+# table of all 1,000,000 six-digit PINs reverses the hash.
+
+NVS_MAGIC = b'JADE_NVS'
+
+
+def nvs_pin_privatekey(nvs_bytes):
+    """The unit PIN private key from an emulator NVS blob, or None (format: jade/libjade/nvs_flash.c)."""
+    if not nvs_bytes or nvs_bytes[:len(NVS_MAGIC)] != NVS_MAGIC:
+        return None
+    p, end = len(NVS_MAGIC), len(nvs_bytes)
+    try:
+        while p < end:
+            nsl = nvs_bytes[p]; p += 1; ns = nvs_bytes[p:p + nsl]; p += nsl
+            kl = nvs_bytes[p]; p += 1; key = nvs_bytes[p:p + kl]; p += kl
+            vl = int.from_bytes(nvs_bytes[p:p + 4], 'little'); p += 4
+            val = nvs_bytes[p:p + vl]; p += vl
+            if ns == b'PIN' and key == b'privatekey' and len(val) == 32:
+                return bytes(val)
+    except IndexError:
+        return None
+    return None
+
+
+def _pin_digits(n):
+    return bytes(int(c) for c in '%0*d' % (PIN_DIGITS, n))      # 42 -> b'\x00\x00\x00\x00\x04\x02'
+
+
+def make_example(folder, jade_dir, nvs_bytes, host, port, pin=None):
+    """Set a PIN record on the local pinserver exactly as a Jade would, using *this* emulator's
+    unit key, so the per-device rainbow table can then reverse it. Returns {'pin', 'id'}.
+
+    This mirrors jade/main/process/pinclient.c: derive pin_secret from the unit key and the PIN
+    digits, sign the payload with the unit key, and POST set_pin. Because it uses the live unit
+    key, the resulting record's pin_pubkey matches the device, so crack_records recovers the PIN.
+    """
+    import base64
+    import random
+    import sys
+    import time
+    import urllib.request
+
+    w = _wally()
+    if w is None:
+        raise RecordError('wallycore is not installed')
+    privkey = nvs_pin_privatekey(nvs_bytes)
+    if not privkey:
+        raise RecordError('this unit has no PIN key yet (set up a wallet on the emulator first)')
+    spub = None
+    pubpath = os.path.join(jade_dir, 'server_public_key.pub')
+    if os.path.isfile(pubpath):
+        with open(pubpath, 'rb') as f:
+            spub = f.read()
+    if not spub:
+        raise RecordError('test server public key not found')
+
+    if pin is None:
+        pin = '%06d' % random.randint(0, PIN_SPACE - 1)
+    if not (isinstance(pin, str) and len(pin) == PIN_DIGITS and pin.isdigit()):
+        raise RecordError('PIN must be %d digits' % PIN_DIGITS)
+
+    if jade_dir not in sys.path:
+        sys.path.insert(0, jade_dir)
+    from pinserver.client import PINClientECDHv2
+
+    hmac_key = hmac.new(privkey, b'\x00', hashlib.sha256).digest()
+    secret = hmac.new(hmac_key, _pin_digits(int(pin)), hashlib.sha256).digest()
+    entropy = os.urandom(32)
+    counter = (int(time.time()) & 0x7fffffff).to_bytes(4, 'little')   # ahead of any stored counter
+    client = PINClientECDHv2(spub, counter)
+    ske, cke = client.get_key_exchange()
+    sig = w.ec_sig_from_bytes(privkey, w.sha256(cke + client.replay_counter + secret + entropy),
+                              w.EC_FLAG_ECDSA | w.EC_FLAG_RECOVERABLE)
+    enc = client.encrypt_request_payload(secret + entropy + sig)
+    body = json.dumps({'data': base64.b64encode(cke + client.replay_counter + enc).decode()}).encode()
+    url = 'http://%s:%d/set_pin' % (host, port)
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, body, {'Content-Type': 'application/json'}),
+                               timeout=10).read()
+    except Exception as e:
+        raise RecordError('the pinserver did not accept the example (%s): %s' % (url, e))
+    rid = bytes(w.sha256(bytes(w.ec_public_key_from_private_key(privkey)))).hex()
+    return {'pin': pin, 'id': rid}
+
+
+_CRACKED = {}          # memorized results: (device_pubkey_hex, hash_pin_secret_hex) -> pin or None
+
+
+def crack_records(folder, jade_dir, nvs_bytes=None):
+    """Reverse each record's sha256(pin_secret) to its 6-digit PIN with this unit's rainbow table.
+
+    A record is only cracked once: the result (the PIN, or None when it cannot be) is memorized in
+    `_CRACKED`, keyed by the unit key in use, so repeat calls do no work and only a newly seen
+    record triggers a table pass. `computed` says whether this call had to build the table.
+    """
+    info = list_records(folder, jade_dir)
+    w = _wally()
+    privkey = nvs_pin_privatekey(nvs_bytes)
+    device_pubkey = None
+    hmac_key = None
+    if privkey:
+        hmac_key = hmac.new(privkey, b'\x00', hashlib.sha256).digest()
+        if w is not None:
+            try:
+                device_pubkey = bytes(w.ec_public_key_from_private_key(privkey)).hex()
+            except Exception:
+                device_pubkey = None
+
+    # Records we could decrypt and have not yet cracked under the current unit key.
+    todo = {}          # hash bytes -> hash hex
+    if hmac_key is not None:
+        for r in info['records']:
+            hps = r.get('hash_pin_secret')
+            if hps and (device_pubkey, hps) not in _CRACKED:
+                todo[bytes.fromhex(hps)] = hps
+
+    computed = bool(todo)
+    elapsed = 0.0
+    if todo:
+        found = {}
+        sha = hashlib.sha256
+        new_hmac = hmac.new
+        t0 = time.time()
+        for n in range(PIN_SPACE):                             # salted like the firmware
+            h = sha(new_hmac(hmac_key, _pin_digits(n), hashlib.sha256).digest()).digest()
+            if h in todo:
+                found[h] = '%06d' % n
+        elapsed = time.time() - t0
+        for raw, hps in todo.items():                          # remember hits *and* misses
+            _CRACKED[(device_pubkey, hps)] = found.get(raw)
+
+    results = []
+    for r in info['records']:
+        hps = r.get('hash_pin_secret')
+        ppk = r.get('pin_pubkey')
+        pin = _CRACKED.get((device_pubkey, hps)) if (hps and hmac_key is not None) else None
+        reason = None
+        if not hps:
+            reason = 'deleted' if not r.get('exists') else ('encrypted' if ppk is None else 'unreadable')
+        elif hmac_key is None:
+            reason = 'no device key available'
+        elif not pin:
+            reason = ('made with a different device key' if device_pubkey and ppk and ppk != device_pubkey
+                      else 'not a 6-digit PIN')
+        results.append({'id': r['id'], 'exists': bool(r.get('exists')), 'pin_pubkey': ppk,
+                        'hash_pin_secret': hps, 'pin': pin, 'reason': reason})
+
+    return {'results': results, 'pin_space': PIN_SPACE, 'digits': PIN_DIGITS, 'elapsed': elapsed,
+            'computed': computed, 'device_key': bool(hmac_key), 'device_pubkey': device_pubkey,
+            'can_decrypt': info['can_decrypt'], 'missing': info['missing'], 'folder': folder}

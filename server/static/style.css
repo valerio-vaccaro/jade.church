@@ -822,6 +822,12 @@ label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--mu
 .ps-key-dec { color: #56d364; border-color: #2ea04388; background: #2ea04314; }
 .ps-msg-tools { margin-bottom: 8px; }
 .ps-msg-tools .spacer { flex: 1; }
+.ps-crack-tools { margin-bottom: 10px; align-items: center; }
+.ps-crack-tools .spacer { flex: 1; }
+.ps-pin-found { font-family: var(--mono); font-weight: 700; font-size: 15px; letter-spacing: 2px; color: #56d364; }
+.ps-pin-why { font-size: 11.5px; }
+#ps-crack-hint { margin: -4px 0 12px; padding: 8px 10px; border: 1px solid #2ea04355; border-radius: 8px;
+  background: #2ea04310; }
 .ps-msgs { max-height: 72vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: #12171c; padding: 4px 0; }
 .ps-msgs:empty { display: none; }
 .ps-msgs.hide-wire .ps-msg-wire, .ps-msgs.hide-dec .ps-msg-dec { display: none; }

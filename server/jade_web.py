@@ -1009,6 +1009,25 @@ def make_handler(app):
                 if path == '/api/pinserver/messages/clear':
                     pinserver_records.clear_messages(PINSERVER_DIR)
                     return self._send_json({'ok': True})
+                if path == '/api/pinserver/crack':
+                    try:
+                        nvs = bytes(app.jade.internal('get_nvs'))
+                    except Exception:                          # emulator down, or no NVS in memory
+                        nvs = None
+                    return self._send_json(pinserver_records.crack_records(PINSERVER_DIR, JADE_DIR, nvs))
+                if path == '/api/pinserver/example':
+                    try:
+                        nvs = bytes(app.jade.internal('get_nvs'))
+                    except Exception:
+                        nvs = None
+                    reach = getattr(app.args, 'pinserver_reach', None)
+                    host = reach[0] if reach else '127.0.0.1'
+                    try:
+                        res = pinserver_records.make_example(PINSERVER_DIR, JADE_DIR, nvs,
+                                                             host, app.args.pinserver_port)
+                        return self._send_json({'ok': True, **res})
+                    except pinserver_records.RecordError as e:
+                        return self._send_json({'error': str(e)}, HTTPStatus.BAD_REQUEST)
                 if path in ('/api/pinserver/reset', '/api/pinserver/delete'):
                     rid = json.loads(self._body() or b'{}').get('id')
                     try:

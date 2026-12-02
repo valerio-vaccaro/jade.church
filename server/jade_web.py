@@ -11,6 +11,7 @@ emulated device are readable by anything that can reach these ports.
 """
 import argparse
 import collections
+import gzip
 import json
 import logging
 import os
@@ -275,6 +276,18 @@ class App:
         self.bus.on_publish = self._record_log
         self._flow_ids = 0
         self._flow_lock = threading.Lock()
+        self._frame_gz = (None, None)          # (frame seq, gzipped frame): compressed once per frame
+        self._frame_gz_lock = threading.Lock()
+
+    def frame_gzip(self, seq, frame):
+        """The frame gzipped, cached by sequence number so several tabs share one compression.
+        A raw RGB565 frame is ~109 KB but mostly flat colour, so it shrinks to a few KB."""
+        with self._frame_gz_lock:
+            cached_seq, data = self._frame_gz
+            if cached_seq != seq or data is None:
+                data = gzip.compress(frame, compresslevel=6, mtime=0)
+                self._frame_gz = (seq, data)
+            return data
 
     # -- logs
     def _record_log(self, event):
@@ -852,9 +865,12 @@ def make_handler(app):
                 seq, frame = app.jade.get_frame()
                 if frame is None:
                     return self._send(HTTPStatus.SERVICE_UNAVAILABLE, b'', 'application/octet-stream')
-                return self._send(HTTPStatus.OK, frame, 'application/octet-stream', {
-                    'X-Frame-Seq': str(seq), 'X-Width': str(app.jade.width),
-                    'X-Height': str(app.jade.height)})
+                headers = {'X-Frame-Seq': str(seq), 'X-Width': str(app.jade.width),
+                           'X-Height': str(app.jade.height), 'Vary': 'Accept-Encoding'}
+                if 'gzip' in self.headers.get('Accept-Encoding', ''):
+                    frame = app.frame_gzip(seq, frame)
+                    headers['Content-Encoding'] = 'gzip'
+                return self._send(HTTPStatus.OK, frame, 'application/octet-stream', headers)
             if path == '/api/reference':
                 return self._send_json(app.reference())
             if path == '/api/flows':

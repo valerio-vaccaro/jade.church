@@ -396,6 +396,39 @@ cd jade-web
 
 then open <http://localhost:8642/>.
 
+### One emulator per visitor (session broker)
+
+`./run.sh --broker` starts `server/session_broker.py` instead: each visitor (browser) gets an
+emulator of their own, up to `--slots` (default 10) at the same time.
+
+- A new visitor gets a free slot with a fresh device. When every slot is taken, the screen
+  says so; **Try again** (or any action) asks again.
+- Above the screen: the slot, its **TCP port** for jadepy and other tools (slot N:
+  `--bridge-port` + N − 1, default 30121–30130) and a countdown. After `--idle-timeout`
+  seconds without activity (default 60) the emulator is stopped and the screen turns gray,
+  marked STOPPED.
+- Activity is a page load, a button or key press, any action that posts to the server (flows,
+  RPC console, camera…), traffic on the slot's TCP port, and a running flow or suite (the
+  countdown pauses). Screen updates are not activity.
+- The next action starts it again with the same storage and firmware, on the same slot (so the
+  same TCP port) if it is still free. The button press that wakes it is not passed on, because
+  the device has just booted. A TCP connection to a stopped slot starts that slot's last emulator.
+- One test pinserver is shared by every slot. The designer pages, `about` and the flow files
+  need no slot: an extra emulator, the hub, serves them.
+- Sessions live in `--sessions-dir` (a temporary folder outside the project by default, so flows
+  cannot read another visitor's storage with `file:`). A session unused for `--session-ttl`
+  (default 24 h) is deleted, and the broker starts with none.
+- Each emulator uses about 75 MB of memory and a few percent of one CPU core while idle.
+  `./run.sh --broker --help` lists every option.
+- The **status** page (`/status.html`, also without the broker) lists every slot and its emulator
+  (visitor, firmware, uptime, auto-stop countdown, TCP port, CPU and memory), the visitors waiting
+  for a slot or holding a stopped emulator, and what the platform uses: the broker, the hub, the
+  pinserver, all emulators, and the machine's memory and load. Visitors are shown by a short hash,
+  never by their cookie. Data: `GET /_status`.
+
+Anyone who can reach a slot's TCP port can drive that emulator, and every emulator's secrets
+can be read: as with the single emulator, never use it with real funds.
+
 ### Firmware builds
 
 `scripts/build_libjade.sh` builds libjade (the Jade firmware as a native library) from

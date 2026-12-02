@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jade.church · status</title>
+<meta name="description" content="Which jade.church emulators are running or waiting, and the CPU and memory they and the platform use.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#151a1f">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand-nav">
+    <h1>jade.church</h1>
+    <nav class="top-nav" aria-label="Tools">
+      <a href="/">libjade emulator</a>
+      <a href="/font-designer.html">font designer</a>
+      <a href="/logo-designer.html">logo designer</a>
+      <a href="/screen-designer.html">screen designer</a>
+      <a href="/pinserver.html">pinserver</a>
+      <a href="/status.html" class="active" aria-current="page">status</a>
+      <a href="/about.html">about</a>
+    </nav>
+  </div>
+  <div class="header-statuses">
+    <span id="st-updated" class="pill st-updated">loading…</span>
+  </div>
+</header>
+
+<main class="fd-page st-page">
+  <section class="st-head">
+    <div>
+      <h2 class="st-title">Status</h2>
+      <p id="st-mode" class="muted"></p>
+    </div>
+    <label class="chk" title="Refresh every 2 seconds"><input id="st-live" type="checkbox" checked> live</label>
+  </section>
+
+  <section class="st-tiles" id="st-tiles" aria-label="Summary"></section>
+
+  <section class="card">
+    <h2>Emulators</h2>
+    <p class="muted small-top">One row per slot. CPU is a percentage of one core; memory is the resident memory of
+      the emulator's processes (web server + libjade worker).</p>
+    <div class="st-table-wrap"><table class="st-table" id="st-slots"></table></div>
+  </section>
+
+  <section class="card" id="st-pending-card">
+    <h2>Pending <span class="st-count" id="st-pending-count"></span></h2>
+    <p class="muted small-top">Visitors without a running emulator: waiting for a free slot, or stopped after
+      being idle (their storage is kept, and their next action starts it again).</p>
+    <div class="st-table-wrap"><table class="st-table" id="st-pending"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>Platform</h2>
+    <p class="muted small-top">The processes that serve jade.church, and the machine they run on.</p>
+    <div class="st-table-wrap"><table class="st-table" id="st-platform"></table></div>
+    <div class="st-host" id="st-host"></div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <span>© 2026 Valerio Vaccaro</span>
+  <a href="https://opensource.org/license/mit/" target="_blank" rel="noopener">MIT License</a>
+</footer>
+<script src="/status.js"></script>
+</body>
+</html>

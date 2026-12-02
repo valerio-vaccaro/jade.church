@@ -4,6 +4,7 @@
 #
 #   ./run.sh [server options]      e.g. ./run.sh --port 8642 --bridge-port 30121
 #   ./run.sh --lib firmware/<file> run a specific firmware binary
+#   ./run.sh --broker [options]    one emulator per visitor (session broker, see --broker --help)
 #
 # All options go to server/jade_web.py (see ./run.sh --help).
 # To build firmware: scripts/build_libjade.sh --help (needs ESP-IDF).
@@ -60,6 +61,13 @@ if [ "$USER_LIB" = 0 ] && [ -z "$HAVE_ANY" ]; then
     echo "No firmware in firmware/. Build one with scripts/build_libjade.sh (needs ESP-IDF)," >&2
     echo "or copy a libjade-*.so (and its .json) there." >&2
     exit 1
+fi
+
+if [ "${1:-}" = "--broker" ]; then
+    # One emulator per visitor (up to --slots), stopped when idle: see server/session_broker.py
+    shift
+    success "Starting the jade.church session broker"
+    exec "$VENV/bin/python" "$ROOT/server/session_broker.py" "$@"
 fi
 
 success "Starting jade-web"

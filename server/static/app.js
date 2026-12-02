@@ -23,13 +23,19 @@ document.addEventListener('click', (e) => {
   imagePreview.showModal();
 });
 
+let session = null;      // the session broker's view of this visitor's emulator (null: no broker)
+
 async function api(path, body, contentType = 'application/json') {
   const opts = body === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': contentType },
     body: contentType === 'application/json' ? JSON.stringify(body) : body,
   };
+  // Behind the session broker an action may start a stopped emulator (it answers when it runs):
+  // show "starting" meanwhile instead of waiting for the next poll.
+  if (opts.method === 'POST' && session && session.state !== 'running') renderSession({ ...session, state: 'starting' });
   const res = await fetch(path, opts);
+  if (opts.method === 'POST' && session && (session.state !== 'running' || res.status === 503)) pollSession();
   const data = res.headers.get('Content-Type')?.includes('json') ? await res.json() : await res.arrayBuffer();
   if (!res.ok) throw Object.assign(new Error(data.error?.message || JSON.stringify(data.error || res.status)), { data });
   return data;
@@ -348,16 +354,13 @@ for (const [label, method, params] of PRESETS) {
 }
 
 // ---------------------------------------------------------------- info + events
-async function loadInfo() {
-  const info = await api('/api/info');
-  $('#app-version').textContent = `version ${info.version || '?'}`;
-  $('#app-version').title = 'Exact tag or commit ID of this checkout';
-  const firmwareName = info.firmware?.file || info.lib || 'unknown firmware';
-  const firmwareLabel = $('#firmware-name-label');
-  firmwareLabel.textContent = firmwareName;
-  firmwareLabel.title = `Running firmware ${firmwareName}`;
-  if (info.bridge) {
-    const dev = `tcp:${info.bridge.host}:${info.bridge.port}`;
+// The CBOR-RPC TCP port. Behind the session broker it is the slot's public port, not the
+// emulator's internal one that /api/info reports.
+let infoBridge = null;
+function renderBridge() {
+  const bridge = session?.tcp || infoBridge;
+  if (bridge) {
+    const dev = `tcp:${bridge.host}:${bridge.port}`;
     $('#bridge').innerHTML = `
       <p class="muted">Standard Jade CBOR-RPC over TCP, driving this same emulated device.
       Connect any jadepy-based client to <code>${dev}</code></p>
@@ -368,6 +371,18 @@ print(jade.get_version_info())</pre>`;
   } else {
     $('#bridge').innerHTML = '<p class="muted">Bridge disabled (started with --bridge-port -1).</p>';
   }
+}
+
+async function loadInfo() {
+  const info = await api('/api/info');
+  $('#app-version').textContent = `version ${info.version || '?'}`;
+  $('#app-version').title = 'Exact tag or commit ID of this checkout';
+  const firmwareName = info.firmware?.file || info.lib || 'unknown firmware';
+  const firmwareLabel = $('#firmware-name-label');
+  firmwareLabel.textContent = firmwareName;
+  firmwareLabel.title = `Running firmware ${firmwareName}`;
+  infoBridge = info.bridge;
+  renderBridge();
 
   const b = info.build || {};
   const fw = info.firmware || {};
@@ -401,11 +416,16 @@ print(jade.get_version_info())</pre>`;
 }
 
 let lastEventT = 0;
+let eventSource = null;
 function connectEvents() {
   const pill = $('#conn');
-  const es = new EventSource('/api/events');
+  if (eventSource) eventSource.close();         // reconnecting, eg. after the broker restarted the emulator
+  const es = eventSource = new EventSource('/api/events');
   es.onopen = () => { shownSeq = -1; wantedSeq = 0; pill.textContent = 'libjade running'; pill.className = 'pill ok'; loadInfo().catch(() => {}); loadStatus(); };
-  es.onerror = () => { pill.textContent = 'disconnected'; pill.className = 'pill bad'; };
+  es.onerror = () => {
+    if (session && session.state !== 'running') return;       // the session bar explains it
+    pill.textContent = 'disconnected'; pill.className = 'pill bad';
+  };
   es.onmessage = (m) => {
     const e = JSON.parse(m.data);
     // the server replays recent events on (re)connect: skip ones already shown
@@ -421,6 +441,95 @@ function connectEvents() {
   };
 }
 connectEvents();
+
+// ---------------------------------------------------------------- session (server/session_broker.py)
+// Served through the session broker, each visitor has an emulator of their own (one of N slots).
+// It is stopped after a minute without activity; the next action (button, key, flow, RPC…)
+// starts it again. Served by jade_web.py directly, /_session does not exist and this stays off.
+const SESSION_HALTED = new Set(['starting', 'stopping', 'stopped', 'full', 'failed']);
+let sessionTimer = null;
+
+async function pollSession() {
+  let s;
+  try {
+    const res = await fetch('/_session', { cache: 'no-store' });
+    s = res.headers.get('Content-Type')?.includes('json') ? await res.json() : null;
+  } catch { return; }                                   // network hiccup: try again next tick
+  if (!s?.broker) { clearInterval(sessionTimer); sessionTimer = null; return; }
+  const before = session?.state;
+  const tcpBefore = JSON.stringify(session?.tcp);
+  session = s;
+  renderSession(s);
+  if (JSON.stringify(s.tcp) !== tcpBefore) renderBridge();
+  if (s.state === 'running' && before && before !== 'running') {
+    // started again: a new emulator process, so a new event stream and fresh device info
+    connectEvents();
+    loadFirmware();
+    runsChanged();
+  }
+}
+
+function fmtLeft(sec) { return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; }
+
+function renderSession(s) {
+  $('#session-bar').hidden = false;
+  const slot = s.slot ? `emulator ${s.slot}/${s.slots_total}` : `no emulator · ${s.slots_used}/${s.slots_total} in use`;
+  $('#session-slot').textContent = s.state === 'running' || !s.slot ? slot : `${slot} (${s.state})`;
+  const tcp = $('#session-tcp');
+  tcp.textContent = '';
+  if (s.tcp) {
+    const code = document.createElement('code');
+    code.textContent = `${s.tcp.host}:${s.tcp.port}`;
+    code.title = `CBOR-RPC over TCP for jadepy and other tools: tcp:${s.tcp.host}:${s.tcp.port} (click to copy)`;
+    code.onclick = () => navigator.clipboard?.writeText(`tcp:${s.tcp.host}:${s.tcp.port}`).then(() => log('[session] TCP address copied'));
+    tcp.append('TCP ', code);
+  }
+  const cd = $('#session-countdown');
+  cd.className = 'session-countdown';
+  if (s.state === 'running' && s.busy) {
+    cd.textContent = 'flow running · auto-stop paused'; cd.classList.add('busy');
+  } else if (s.state === 'running') {
+    cd.textContent = `auto-stop in ${fmtLeft(s.idle_left)}`;
+    if (s.idle_left <= 10) cd.classList.add('last'); else if (s.idle_left <= 20) cd.classList.add('soon');
+  } else {
+    cd.textContent = '';
+  }
+
+  const halted = SESSION_HALTED.has(s.state);
+  device.classList.toggle('halted', halted);
+  const overlay = $('#screen-overlay');
+  overlay.hidden = !halted;
+  overlay.classList.toggle('starting', s.state === 'starting');
+  const btn = $('#screen-overlay-btn');
+  const view = {
+    starting: ['STARTING', 'Starting an emulator…', null],
+    stopping: ['STOPPED', 'Stopping…', null],
+    stopped: ['STOPPED', `Stopped after ${s.idle_timeout} s without activity. Press a button, a key or run a flow to start it again.`, 'Start'],
+    full: ['NO FREE EMULATOR', `${s.error || 'Every emulator is in use.'} Try again in a moment.`, 'Try again'],
+    failed: ['FAILED', s.error || 'The emulator did not start.', 'Try again'],
+  }[s.state];
+  if (view) {
+    $('#screen-overlay-label').textContent = view[0];
+    $('#screen-overlay-text').textContent = view[1];
+    btn.hidden = !view[2];
+    btn.textContent = view[2] || '';
+  }
+  if (halted) {
+    const pill = $('#conn');
+    pill.textContent = s.state === 'full' ? 'no free emulator' : s.state;
+    pill.className = s.state === 'starting' ? 'pill' : 'pill bad';
+  }
+}
+
+$('#screen-overlay-btn').onclick = async () => {
+  $('#screen-overlay-btn').hidden = true;
+  renderSession({ ...session, state: 'starting' });
+  try { await fetch('/_session', { method: 'POST' }); } catch { /* shown by the next poll */ }
+  pollSession();
+};
+
+sessionTimer = setInterval(pollSession, 1000);
+pollSession();
 
 // ---------------------------------------------------------------- firmware selection (Device box)
 async function loadFirmware() {

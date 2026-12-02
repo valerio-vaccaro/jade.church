@@ -30,6 +30,7 @@
       <a href="/logo-designer.html">logo designer</a>
       <a href="/screen-designer.html">screen designer</a>
       <a href="/pinserver.html">pinserver</a>
+      <a href="/status.html">status</a>
       <a href="/about.html">about</a>
     </nav>
   </div>
@@ -47,8 +48,18 @@
   </aside>
   <section class="device-col">
     <div id="firmware-name-label" class="firmware-name-label">firmware …</div>
+    <div id="session-bar" class="session-bar" role="status" aria-live="polite" hidden>
+      <span id="session-slot" class="session-slot"></span>
+      <span id="session-tcp" class="session-tcp"></span>
+      <span id="session-countdown" class="session-countdown"></span>
+    </div>
     <div class="device" id="device" tabindex="0" aria-label="Jade screen. Use arrow keys and Enter.">
       <canvas id="screen" width="320" height="170"></canvas>
+      <div id="screen-overlay" class="screen-overlay" hidden>
+        <strong id="screen-overlay-label"></strong>
+        <span id="screen-overlay-text"></span>
+        <button id="screen-overlay-btn" class="small-btn" hidden></button>
+      </div>
     </div>
     <div class="buttons">
       <button data-ev="left" title="Left / Up arrow">◀</button>

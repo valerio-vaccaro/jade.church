@@ -35,6 +35,7 @@ from firmware import default_firmware, describe as describe_firmware, list_firmw
 from reference import build_reference
 from libjade_host import LOG_LEVELS, JadeRpcError, LibJadeHost
 import pinserver_records
+import procstats
 
 logger = logging.getLogger('jade-web')
 
@@ -276,8 +277,38 @@ class App:
         self.bus.on_publish = self._record_log
         self._flow_ids = 0
         self._flow_lock = threading.Lock()
+        self.started_at = time.time()
+        self.pinserver = None                   # the test pinserver process, when this server started it
+        self._sampler = procstats.Sampler()
         self._frame_gz = (None, None)          # (frame seq, gzipped frame): compressed once per frame
         self._frame_gz_lock = threading.Lock()
+
+    def status_page(self):
+        """The status page's data (GET /_status) for a single emulator: the same shape the
+        session broker returns, with one slot."""
+        sampler = self._sampler.snapshot()
+        proc = getattr(self.jade, '_process', None)
+        worker = proc.pid if proc is not None and proc.is_alive() else None
+        me = os.getpid()
+        pin = self.pinserver.pid if self.pinserver and self.pinserver.poll() is None else None
+        f = self.flow
+        busy = bool(self.suite) or bool(f is not None and f.status == 'running')
+        slot = {'slot': 1, 'state': 'running' if worker else 'stopped', 'session': None, 'you': True,
+                'pid': worker, 'busy': busy, 'firmware': os.path.basename(self.args.lib),
+                'started': sampler.started(worker), 'usage': sampler.tree(worker), 'idle_left': None,
+                'tcp_port': self.bridge.port if self.bridge else None}
+        server_pids = [p for p in sampler.descendants(me) if p not in sampler.descendants(worker or -1)
+                       and p not in sampler.descendants(pin or -1)]
+        platform = {
+            'server': {'pid': me, 'usage': sampler.usage(server_pids), 'started': self.started_at},
+            'pinserver': {'pid': pin, 'usage': sampler.tree(pin), 'started': sampler.started(pin),
+                          'external': bool(getattr(self.args, 'pinserver_reach', None)) and pin is None},
+            'emulators': {'usage': slot['usage']},
+            'total': {'usage': sampler.tree(me)},
+        }
+        return {'mode': 'single', 'now': time.time(), 'started': self.started_at, 'idle_timeout': None,
+                'slots_total': 1, 'host': procstats.host_info(), 'platform': platform,
+                'slots': [slot], 'pending': []}
 
     def frame_gzip(self, seq, frame):
         """The frame gzipped, cached by sequence number so several tabs share one compression.
@@ -718,7 +749,7 @@ def remember_firmware(path):
     if not item:
         return
     os.makedirs(os.path.dirname(FIRMWARE_STATE), exist_ok=True)
-    tmp = FIRMWARE_STATE + '.tmp'
+    tmp = f'{FIRMWARE_STATE}.{os.getpid()}.tmp'    # per process: the session broker starts several at once
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(item['file'] + '\n')
     os.replace(tmp, FIRMWARE_STATE)
@@ -922,6 +953,8 @@ def make_handler(app):
                 f = app.flow
                 return self._send_json(None if f is None else {
                     'id': f.id, 'status': f.status, 'error': f.error, 'screenshots': f.screenshots})
+            if path == '/_status':                  # the status page (also served by the session broker)
+                return self._send_json(app.status_page())
             if path == '/api/nvs':
                 return self._send(HTTPStatus.OK, app.jade.internal('get_nvs'), 'application/octet-stream',
                                   {'Content-Disposition': 'attachment; filename="nvs_flash.bin"'})
@@ -1186,7 +1219,7 @@ def main():
         app.bridge.start()
         logger.info('CBOR bridge listening: device "tcp:%s:%d"', args.bridge_host, app.bridge.port)
 
-    pinserver = start_test_pinserver(args)
+    pinserver = app.pinserver = start_test_pinserver(args)
 
     handler = make_handler(app)
     server = ThreadingHTTPServer((args.host, args.port), handler)

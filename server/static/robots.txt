@@ -3,5 +3,7 @@ User-agent: *
 Allow: /
 Disallow: /api/
 Disallow: /screenshots/
+Disallow: /_session
+Disallow: /_status
 
 Sitemap: https://jade.church/sitemap.xml

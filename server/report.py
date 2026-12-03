@@ -120,6 +120,8 @@ def _run_section(rec):
     if suite:
         out.append(f'<div class="muted">suite “{_e(suite.get("name"))}”, flow {_e(suite.get("index"))}'
                    f' of {_e(suite.get("total"))}</div>')
+    if rec.get('emulator'):
+        out.append(f'<div class="muted">emulator: {_e(rec["emulator"])}</div>')
     if rec.get('file'):
         out.append(f'<div class="muted">file: {_e(rec["file"])}</div>')
     fw = rec.get('firmware') or {}
@@ -180,9 +182,11 @@ def build_html(records, title):
     steps = sum(r.get('steps_total') or 0 for r in records)
     seconds = sum(r.get('seconds') or 0 for r in records)
     rows = []
+    by_emulator = any(r.get('emulator') for r in records)
     for r in records:
         st = r.get('status') or ''
-        rows.append(f'<tr><td class="nw {_e(st)}">{ICONS.get(st, "")} {_e(st)}</td>'
+        emu = f'<td class="nw">{_e(r.get("emulator") or "")}</td>' if by_emulator else ''
+        rows.append(f'<tr>{emu}<td class="nw {_e(st)}">{ICONS.get(st, "")} {_e(st)}</td>'
                     f'<td><a href="#{_e(r["dir"])}">{_e(r.get("name"))}</a></td>'
                     f'<td class="nw">{_e(fw_short(r.get("firmware")))}</td>'
                     f'<td class="nw">{_e(_when(r.get("started")))}</td><td class="num">{_e(r.get("seconds"))}</td>'
@@ -199,7 +203,7 @@ def build_html(records, title):
 <div class="muted">Exported from jade.church on {_e(_when(time.time()))} · {len(records)} run(s)</div>
 <div class="totals"><div><b>{len(records)}</b>runs</div>{cards}<div><b>{steps}</b>steps</div>
 <div><b>{round(seconds, 1)}</b>seconds</div></div>
-<table><tr><th>status</th><th>flow</th><th>firmware</th><th>started</th><th>s</th><th>steps</th><th>shots</th><th>error</th></tr>
+<table><tr>{'<th>emulator</th>' if by_emulator else ''}<th>status</th><th>flow</th><th>firmware</th><th>started</th><th>s</th><th>steps</th><th>shots</th><th>error</th></tr>
 {''.join(rows)}</table>
 {''.join(_run_section(r) for r in records)}
 </main>
@@ -214,27 +218,47 @@ def build_html(records, title):
 
 def export_zip(runs_dir, names):
     """Zip the named run folders (oldest first) plus an index.html report. Returns (bytes, filename)."""
-    records = []
-    for name in names:
+    return export_zip_from([(runs_dir, name, None) for name in names])
+
+
+def export_zip_from(sources):
+    """Zip runs from one or more run folders plus an index.html report: sources are
+    (runs_dir, name, emulator) tuples. With an emulator id, the run goes under emulator-<id>/
+    and the report names its emulator; runs are grouped by emulator, oldest first.
+    Returns (bytes, filename)."""
+    records, order = [], {}
+    for runs_dir, name, emulator in sources:
         try:
             with open(os.path.join(runs_dir, name, 'run.json'), encoding='utf-8') as f:
                 rec = json.load(f)
         except (OSError, ValueError):
             continue
+        rec['_src'] = os.path.join(runs_dir, name)
         rec['dir'] = name
+        if emulator:
+            prefix = f'emulator-{emulator}/'
+            rec['dir'] = prefix + name
+            rec['emulator'] = emulator
+            rec['screenshots'] = [prefix + p for p in rec.get('screenshots') or []]
+            for r in rec.get('records') or []:
+                if r.get('screenshots'):
+                    r['screenshots'] = [prefix + p for p in r['screenshots']]
+        order.setdefault(emulator, len(order))
         records.append(rec)
     if not records:
         raise ValueError('no runs to export')
-    records.sort(key=lambda r: r.get('started') or 0)
+    records.sort(key=lambda r: (order[r.get('emulator')], r.get('started') or 0))
+    emulators = {r.get('emulator') for r in records} - {None}
     stamp = time.strftime('%Y%m%d-%H%M%S')
     root = f'jade.church-report-{stamp}'
     title = (f'jade.church run: {records[0].get("name")}' if len(records) == 1
-             else f'jade.church runs ({len(records)})')
+             else f'jade.church runs ({len(records)})' if len(emulators) < 2
+             else f'jade.church runs ({len(records)}, {len(emulators)} emulators)')
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr(f'{root}/index.html', build_html(records, title))
         for rec in records:
-            folder = os.path.join(runs_dir, rec['dir'])
+            folder = rec['_src']
             for fname in sorted(os.listdir(folder)):
                 full = os.path.join(folder, fname)
                 if os.path.isfile(full) and not os.path.islink(full):

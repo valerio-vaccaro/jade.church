@@ -51,6 +51,7 @@
     <div id="session-bar" class="session-bar" role="status" aria-live="polite" hidden>
       <span id="session-slot" class="session-slot"></span>
       <span id="session-tcp" class="session-tcp"></span>
+      <span id="session-logs" class="session-logs"></span>
       <span id="session-countdown" class="session-countdown"></span>
     </div>
     <div class="device" id="device" tabindex="0" aria-label="Jade screen. Use arrow keys and Enter.">
@@ -178,6 +179,9 @@
           <button id="runs-export-selected" disabled title="Download the selected runs as a zipped HTML report with their screenshots">Export selected</button>
           <button id="runs-export-all" title="Download every run as a zipped HTML report with their screenshots">Export all</button>
           <span class="spacer"></span>
+          <select id="runs-emulator" aria-label="Whose runs" title="Your emulator's runs, another emulator's (read only), or every emulator's grouped by emulator" hidden>
+            <option value="">my emulator</option><option value="all">all emulators</option>
+          </select>
           <select id="runs-filter" aria-label="Filter runs">
             <option value="">all runs</option><option value="pending">pending only</option><option value="failed">failed only</option><option value="cancelled">cancelled only</option><option value="passed">passed only</option><option value="fwerrors">with firmware errors</option>
           </select>

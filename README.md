@@ -413,11 +413,29 @@ emulator of their own, up to `--slots` (default 10) at the same time.
 - The next action starts it again with the same storage and firmware, on the same slot (so the
   same TCP port) if it is still free. The button press that wakes it is not passed on, because
   the device has just booted. A TCP connection to a stopped slot starts that slot's last emulator.
+- Run reports stay available while the emulator is stopped (or waiting for a slot): the
+  Results tab lists past runs with their screenshots, and exporting or deleting them does not
+  start the emulator. **Rerun** does, because it runs the flow again.
+- The **emulator picker** in the Results tab shows your own runs, another emulator's runs, or
+  **all emulators** grouped by emulator id (the same id as on the status page). Other emulators'
+  runs are read only: you can open them, see their screenshots and export them, but only your
+  own can be deleted or run again. **Export all** with *all emulators* downloads one report
+  with a folder per emulator.
 - One test pinserver is shared by every slot. The designer pages, `about` and the flow files
   need no slot: an extra emulator, the hub, serves them.
-- Sessions live in `--sessions-dir` (a temporary folder outside the project by default, so flows
-  cannot read another visitor's storage with `file:`). A session unused for `--session-ttl`
-  (default 24 h) is deleted, and the broker starts with none.
+- Sessions live in `--sessions-dir` (default `~/.local/state/jade-church/sessions`, outside the
+  project so flows cannot read another visitor's storage with `file:`). Each holds the
+  emulator's storage, its runs, its log and its last slot, and survives a broker restart: the
+  restarted broker brings every session back (stopped), and the cookie (kept for
+  `--session-ttl`) gives the browser its own emulator, storage and run history again, on the
+  same slot when it is free. A session unused for `--session-ttl` (default 30 days, `0` = for
+  ever) is deleted.
+- Each emulator's **log** (firmware output, device messages, jade-web activity) is saved in its
+  session too. The **log &lt;id&gt;** link above the screen opens it:
+  `/api/logs?emulator=<id>` returns it as plain text (add `&download` for a file), running or
+  stopped, without a cookie, so the link can be shared or fetched with `curl`. As with run
+  reports, anyone who knows the id can read it. **Download** in the Log box also gives the whole
+  saved log, across restarts.
 - Each emulator uses about 75 MB of memory and a few percent of one CPU core while idle.
   `./run.sh --broker --help` lists every option.
 - The **status** page (`/status.html`, also without the broker) lists every slot and its emulator

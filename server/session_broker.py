@@ -11,6 +11,14 @@ history. When every slot is taken, the page says so.
     storage, on the same slot (so the same TCP port) when that slot is still free.
   - Activity: page loads, every POST the page makes, bytes over the slot's TCP port, and a
     running flow or suite. Screen updates and other polling are not activity.
+  - Every emulator's run reports can be read and exported by anyone (?emulator=<id>, or =all
+    grouped by emulator); only your own can be deleted or run again.
+  - A stopped emulator's run reports stay readable: the broker serves the run history, its
+    screenshots, the zipped export and deleting runs from the session's folder on disk.
+  - Each emulator's log (firmware output, device messages, activity) is kept in its session
+    folder too: GET /api/logs?emulator=<id> returns it as text, running or not.
+  - Sessions (storage, runs, log, last slot) are kept on disk and survive a broker restart; the
+    cookie lasts --session-ttl, so a browser gets its own emulator back.
   - Slot N (1-based) has the TCP port --bridge-port + N - 1, speaking Jade's CBOR-RPC: point
     jadepy or other tools at it. Connecting to a stopped slot starts its last emulator again.
   - Pages and data that need no emulator (font/logo/screen designers, about, flow files, the
@@ -37,16 +45,16 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import jade_web
 import procstats
+import report
 from firmware import default_firmware, list_firmware
 
 logger = logging.getLogger('jade-broker')
@@ -64,6 +72,9 @@ SHARED_GET = ('/api/reference', '/api/flows', '/api/fonts', '/api/logos', '/api/
               '/api/pinserver')
 SHARED_POST = ('/api/flow/check', '/api/pinserver/messages/clear', '/api/pinserver/reset',
                '/api/pinserver/delete')
+# Run history (reports and their screenshots) is read from the session's folder on disk while its
+# emulator is not running, so past runs can be read, exported and deleted without starting it.
+RUNS_OFFLINE_POST = ('/api/runs/export', '/api/runs/delete')
 
 
 def _under(path, prefixes):
@@ -90,14 +101,14 @@ def port_in_use(port):
         return s.connect_ex(('127.0.0.1', port)) == 0
 
 
-def start_instance(port, bridge_port, nvs_file, runs_dir, lib, log_path, args):
+def start_instance(port, bridge_port, nvs_file, runs_dir, lib, log_path, args, messages=None):
     """Start a jade_web.py on 127.0.0.1:port in a process group of its own. Returns the process
-    once it answers, or raises RuntimeError."""
+    once it answers, or raises RuntimeError. `messages`: the file its log book is kept in."""
     cmd = [sys.executable, JADE_WEB, '--host', '127.0.0.1', '--port', str(port),
            '--bridge-host', '127.0.0.1', '--bridge-port', str(bridge_port),
            '--nvs-file', nvs_file, '--runs-dir', runs_dir, '--lib', lib,
            '--pinserver-port', str(args.pinserver_port), '--pinserver-host', args.pinserver_host,
-           '--log-level', args.log_level]
+           '--log-level', args.log_level] + (['--log-file', messages] if messages else [])
     with open(log_path, 'ab') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 cwd=jade_web.ROOT, start_new_session=True)
@@ -151,6 +162,8 @@ class Session:
         self.dir = os.path.join(sessions_dir, sid)
         self.nvs = os.path.join(self.dir, 'nvs_flash.bin')
         self.runs = os.path.join(self.dir, 'runs')
+        self.messages = os.path.join(self.dir, 'messages.log')   # its log book (jade_web --log-file)
+        self.meta = os.path.join(self.dir, 'session.json')       # what a broker restart needs
         self.lib = lib
         # new | starting | running | stopping | stopped | full | failed
         self.state = 'new'
@@ -165,6 +178,40 @@ class Session:
         self.label = hashlib.sha256(sid.encode()).hexdigest()[:6]   # shown on the status page, not the cookie
         self.started_at = None           # wall clock: when its emulator last started
         self.state_since = time.time()   # wall clock: when it entered its state
+
+    def save(self):
+        """Write what is needed to bring this session back after a broker restart."""
+        data = {'seen': self.seen, 'last_slot': self.last_slot, 'lib': self.lib}
+        tmp = f'{self.meta}.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(data, f)
+            os.replace(tmp, self.meta)
+        except OSError as exc:
+            logger.warning('session %s: cannot save %s: %s', self.sid[:6], self.meta, exc)
+
+    @classmethod
+    def load(cls, sid, sessions_dir, default_lib):
+        """A session kept on disk by an earlier broker, stopped; None if it is not one."""
+        s = cls(sid, sessions_dir, default_lib)
+        try:
+            with open(s.meta, encoding='utf-8') as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError):
+            return None
+        try:
+            s.seen = float(data.get('seen') or os.path.getmtime(s.dir))
+        except (OSError, TypeError, ValueError):
+            return None
+        lib = data.get('lib')
+        if isinstance(lib, str) and os.path.isfile(lib):
+            s.lib = lib
+        if isinstance(data.get('last_slot'), int):
+            s.last_slot = data['last_slot']
+        s.state, s.state_since = 'stopped', s.seen
+        return s
 
 
 class Broker:
@@ -185,10 +232,32 @@ class Broker:
         sid = secrets.token_urlsafe(16)
         session = Session(sid, self.args.sessions_dir, self.args.lib)
         os.makedirs(session.runs, exist_ok=True)
+        session.save()
         with self.lock:
             self.sessions[sid] = session
         logger.info('new session %s', sid[:6])
         return session
+
+    def restore_sessions(self):
+        """Bring back the sessions an earlier broker kept in --sessions-dir, all stopped; each
+        slot goes back to its last user first."""
+        found = []
+        for name in os.listdir(self.args.sessions_dir):
+            if SID_RE.match(name) and os.path.isdir(os.path.join(self.args.sessions_dir, name)):
+                s = Session.load(name, self.args.sessions_dir, self.args.lib)
+                if s is not None:
+                    found.append(s)
+        found.sort(key=lambda s: s.seen)
+        with self.lock:
+            for s in found:
+                if s.last_slot is not None and not 0 <= s.last_slot < len(self.slots):
+                    s.last_slot = None
+                self.sessions[s.sid] = s
+                if s.last_slot is not None:
+                    slot = self.slots[s.last_slot]
+                    slot.last_session, slot.released = s, s.seen     # the most recent user wins
+        if found:
+            logger.info('%d session(s) restored from %s', len(found), self.args.sessions_dir)
 
     def session(self, sid):
         if not sid or not SID_RE.match(sid):
@@ -245,7 +314,7 @@ class Broker:
         log_path = os.path.join(session.dir, 'emulator.log')
         try:
             proc = start_instance(slot.web_port, slot.bridge_port, session.nvs, session.runs,
-                                  session.lib, log_path, self.args)
+                                  session.lib, log_path, self.args, messages=session.messages)
             error = None
         except Exception as exc:                # noqa: BLE001 - reported to the page
             proc, error = None, str(exc)
@@ -263,6 +332,7 @@ class Broker:
                 session.slot, session.state, session.error = None, 'failed', error
                 session.state_since = time.time()
             self.lock.notify_all()
+        session.save()
         return proc is not None
 
     def stop(self, session, reason):
@@ -284,6 +354,7 @@ class Broker:
             session.slot, session.proc, session.busy = None, None, False
             session.state, session.state_since = 'stopped', time.time()
             self.lock.notify_all()
+        session.save()
         logger.info('session %s: emulator %d stopped (%s)', session.sid[:6], slot.index + 1, reason)
 
     def session_on_slot(self, slot):
@@ -300,6 +371,18 @@ class Broker:
         with self.lock:
             return session if session.slot is slot else None
 
+    def emulators(self, viewer):
+        """Every session's emulator, for reading run histories: its id (the label the status
+        page shows), whether it is the viewer's, its state, slot and run folder."""
+        with self.lock:
+            out = []
+            for s in self.sessions.values():
+                slot = s.slot or (self.slots[s.last_slot] if s.last_slot is not None else None)
+                out.append({'id': s.label, 'you': s is viewer, 'state': s.state,
+                            'slot': slot.index + 1 if slot else None, 'runs_dir': s.runs,
+                            'messages': s.messages})
+            return out
+
     def describe(self, session, request_host):
         """The page's view of its session (GET /_session)."""
         t = self.args.idle_timeout
@@ -310,8 +393,9 @@ class Broker:
             if session is None:
                 return info
             slot = session.slot or (self.slots[session.last_slot] if session.last_slot is not None else None)
-            info.update(state=session.state, busy=session.busy, error=session.error,
-                        slot=slot.index + 1 if slot else None)
+            info.update(id=session.label, state=session.state, busy=session.busy, error=session.error,
+                        slot=slot.index + 1 if slot else None,
+                        logs_url=f'/api/logs?emulator={session.label}')
             if session.state == 'running':
                 info['idle_left'] = t if session.busy else max(0, round(t - (time.monotonic() - session.last_activity)))
             if slot and slot.tcp_port:
@@ -405,9 +489,12 @@ class Broker:
             session.error = f'The emulator exited (code {proc.returncode}).'
             self.lock.notify_all()
         logger.warning('session %s: emulator %d exited (code %s)', session.sid[:6], slot.index + 1, proc.returncode)
+        session.save()
         stop_instance(proc)                       # reap what is left of its process group
 
     def _forget_old_sessions(self):
+        if self.args.session_ttl <= 0:              # kept for ever
+            return
         cutoff = time.time() - self.args.session_ttl
         with self.lock:
             old = [s for s in self.sessions.values()
@@ -440,7 +527,10 @@ class Broker:
         with self.lock:
             self.closing = True
             procs = [s.proc for s in self.sessions.values() if s.proc]
+            sessions = list(self.sessions.values())
             self.lock.notify_all()
+        for s in sessions:
+            s.save()
         threads = [threading.Thread(target=stop_instance, args=(p,)) for p in procs + [self.hub]]
         for t in threads:
             t.start()
@@ -530,7 +620,9 @@ def make_handler(broker):
             self.wfile.write(body)
 
         def _cookie_header(self, sid):
-            self.send_header('Set-Cookie', f'{COOKIE}={sid}; Path=/; HttpOnly; SameSite=Strict')
+            # lasts as long as the session is kept (refreshed on every page load)
+            ttl = broker.args.session_ttl if broker.args.session_ttl > 0 else 10 * 365 * 24 * 3600
+            self.send_header('Set-Cookie', f'{COOKIE}={sid}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Strict')
 
         def _sid(self):
             try:
@@ -575,7 +667,20 @@ def make_handler(broker):
                     session = broker.new_session()
                 broker.touch(session)
                 broker.ensure_running(session)            # when full, the page itself says so
-                return self._proxy(broker.hub_port, method, body, cookie=session.sid if new else None)
+                return self._proxy(broker.hub_port, method, body, cookie=session.sid)
+
+            emulator = parse_qs(urlsplit(self.path).query).get('emulator', [''])[0]
+            if emulator and method == 'GET' and path == '/api/logs':
+                return self._logs_of(session, emulator)   # a direct link: no session needed
+            if emulator and (_under(path, ('/api/runs',)) or path.startswith('/screenshots/')):
+                if session is None:
+                    return self._json({'error': 'No emulator session: reload the page.'}, HTTPStatus.UNAUTHORIZED)
+                return self._runs_of(session, emulator, method, path, body)
+
+            if path.startswith('/screenshots/'):          # the visitor's own runs, running or not
+                if session is None:
+                    return self._json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+                return self._file(session.runs, path[len('/screenshots/'):], 'image/png')
 
             if not path.startswith('/api/') or _under(path, SHARED_GET if method == 'GET' else SHARED_POST):
                 return self._proxy(broker.hub_port, method, body)
@@ -584,6 +689,17 @@ def make_handler(broker):
             if session is None:
                 return self._json({'error': {'code': 'no-session', 'message': 'No emulator session: reload the page.'}},
                                   HTTPStatus.UNAUTHORIZED)
+            if method == 'GET' and path == '/api/logs':          # the whole log, across restarts
+                return self._log_file(session.messages, download=True)
+            if session.state != 'running' and method == 'POST' and path == '/api/logs/clear':
+                try:
+                    open(session.messages, 'w').close()
+                except OSError:
+                    pass
+                return self._json({'ok': True})
+            if session.state != 'running' and (
+                    (method == 'GET' and _under(path, ('/api/runs',))) or (method == 'POST' and path in RUNS_OFFLINE_POST)):
+                return self._runs_offline(session, method, path, body)
             if method == 'POST':
                 broker.touch(session)
                 if session.state != 'running':
@@ -601,6 +717,149 @@ def make_handler(broker):
                                              'message': session.error if full else 'The emulator is stopped.'}},
                                   HTTPStatus.SERVICE_UNAVAILABLE)
             self._proxy(port, method, body)
+
+        def _send(self, status, body, ctype, extra=None):
+            self.send_response(status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _file(self, base, rel, ctype):
+            base = os.path.realpath(base)
+            full = os.path.realpath(os.path.join(base, rel))
+            if not full.startswith(base + os.sep) or not os.path.isfile(full):
+                return self._json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            with open(full, 'rb') as f:
+                self._send(HTTPStatus.OK, f.read(), ctype)
+
+        def _runs_of(self, session, emulator, method, path, body):
+            """Another emulator's run history, or every emulator's (?emulator=<id> or =all), read
+            from the sessions' folders: anyone can read and export them; only the visitor's own
+            runs can be deleted or run again (through the usual, parameterless requests)."""
+            emus = broker.emulators(session)
+            if emulator == 'all':
+                if method == 'GET' and path == '/api/runs':
+                    out = []
+                    for e in emus:
+                        e.pop('messages')
+                        runs = jade_web.list_runs(e.pop('runs_dir'))
+                        if runs or e['you']:
+                            e['count'] = len(runs)
+                            e['latest'] = runs[0].get('started') if runs else None
+                            e['runs'] = runs
+                            out.append(e)
+                    # yours first, then the most recently used
+                    out.sort(key=lambda e: (not e['you'], -(e['latest'] or 0)))
+                    return self._json({'emulators': out})
+                if method == 'POST' and path == '/api/runs/export':
+                    req = self._json_body(body)
+                    if req is None:
+                        return
+                    dirs = {e['id']: e['runs_dir'] for e in emus}
+                    if req.get('all'):
+                        sources = [(d, r['dir'], i) for i, d in dirs.items() for r in jade_web.list_runs(d)]
+                    else:              # "<emulator id>/<run folder>"
+                        sources = []
+                        for key in req.get('dirs') or []:
+                            i, _, name = key.partition('/') if isinstance(key, str) else ('', '', '')
+                            if i in dirs and jade_web.run_dir(dirs[i], name):
+                                sources.append((dirs[i], name, i))
+                    return self._export(sources)
+                return self._json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            target = next((e for e in emus if e['id'] == emulator), None)
+            if target is None:
+                return self._json({'error': f'no emulator {emulator}'}, HTTPStatus.NOT_FOUND)
+            runs = target['runs_dir']
+            if method == 'GET':
+                if path.startswith('/screenshots/'):
+                    return self._file(runs, path[len('/screenshots/'):], 'image/png')
+                if path == '/api/runs':
+                    return self._json({'runs': jade_web.list_runs(runs), 'busy': False, 'suite': None,
+                                       'emulator': {k: v for k, v in target.items()
+                                                    if k not in ('runs_dir', 'messages')}})
+                try:
+                    rec = jade_web.get_run(runs, path[len('/api/runs/'):])
+                except (OSError, ValueError):
+                    rec = None
+                return self._json(rec) if rec else self._json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            if path == '/api/runs/export':
+                req = self._json_body(body)
+                if req is None:
+                    return
+                names = [r['dir'] for r in jade_web.list_runs(runs)] if req.get('all') else req.get('dirs') or []
+                return self._export([(runs, n, emulator) for n in names
+                                     if isinstance(n, str) and jade_web.run_dir(runs, n)])
+            return self._json({'error': "only your own emulator's runs can be changed"}, HTTPStatus.FORBIDDEN)
+
+        def _logs_of(self, viewer, emulator):
+            """An emulator's log (?emulator=<id>), from its session folder, running or not."""
+            target = next((e for e in broker.emulators(viewer) if e['id'] == emulator), None)
+            if target is None:
+                return self._json({'error': f'no emulator {emulator}'}, HTTPStatus.NOT_FOUND)
+            download = 'download' in parse_qs(urlsplit(self.path).query)
+            return self._log_file(target['messages'], download, emulator)
+
+        def _log_file(self, path, download, label=None):
+            try:
+                with open(path, 'rb') as f:
+                    data = f.read()
+            except FileNotFoundError:
+                data = b''
+            except OSError as exc:
+                return self._json({'error': str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            extra = {}
+            if download:
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                name = f'jade.church-log-{label}-{stamp}.txt' if label else f'jade.church-log-{stamp}.txt'
+                extra['Content-Disposition'] = f'attachment; filename="{name}"'
+            return self._send(HTTPStatus.OK, data, 'text/plain; charset=utf-8', extra)
+
+        def _json_body(self, body):
+            try:
+                req = json.loads(body or b'{}')
+                if isinstance(req, dict):
+                    return req
+                err = 'expected a JSON object'
+            except ValueError as e:
+                err = str(e)
+            self._json({'error': f'bad request: {err}'}, HTTPStatus.BAD_REQUEST)
+            return None
+
+        def _export(self, sources):
+            try:
+                data, fname = report.export_zip_from(sources)
+            except ValueError as e:
+                return self._json({'error': str(e)}, HTTPStatus.NOT_FOUND)
+            return self._send(HTTPStatus.OK, data, 'application/zip',
+                              {'Content-Disposition': f'attachment; filename="{fname}"'})
+
+        def _runs_offline(self, session, method, path, body):
+            """The run history of a session whose emulator is not running, read from its folder
+            (the same answers jade_web.py gives, with nothing in progress)."""
+            runs = session.runs
+            if method == 'GET':
+                if path == '/api/runs':
+                    return self._json({'runs': jade_web.list_runs(runs), 'busy': False, 'suite': None})
+                try:
+                    rec = jade_web.get_run(runs, path[len('/api/runs/'):])
+                except (OSError, ValueError):
+                    rec = None
+                return self._json(rec) if rec else self._json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            req = self._json_body(body)
+            if req is None:
+                return
+            names = [r['dir'] for r in jade_web.list_runs(runs) if r.get('dir')] if req.get('all') \
+                else req.get('dirs') or []
+            names = [n for n in names if isinstance(n, str)]
+            if path == '/api/runs/delete':
+                deleted, skipped = jade_web.delete_runs(runs, names)
+                return self._json({'deleted': deleted, 'skipped': skipped})
+            return self._export([(runs, n, None) for n in names if jade_web.run_dir(runs, n)])
 
         def _proxy(self, port, method, body, cookie=None):
             headers = {k: v for k, v in self.headers.items()
@@ -649,24 +908,24 @@ def make_handler(broker):
 
 
 def prepare_sessions_dir(path):
-    """Create the sessions folder, or empty one this broker made before (sessions do not survive
-    a broker restart). A folder without the marker file is never emptied."""
+    """Create the sessions folder, or reuse one this broker made before: its sessions are kept
+    and restored (Broker.restore_sessions). A non-empty folder without the marker is refused."""
     path = os.path.realpath(path)
     root = os.path.realpath(jade_web.ROOT)
     if os.path.commonpath([path, root]) == root:
         # inside the project, any flow could read other sessions' storage with "file:<path>"
         sys.exit(f'--sessions-dir must be outside the project folder ({root}): flows can read any file inside it')
     marker = os.path.join(path, SESSIONS_MARKER)
-    if os.path.isdir(path) and os.listdir(path):
-        if not os.path.exists(marker):
-            sys.exit(f'--sessions-dir {path} is not empty and was not made by the broker')
-        for name in os.listdir(path):
-            full = os.path.join(path, name)
-            if name != SESSIONS_MARKER and os.path.isdir(full):
-                shutil.rmtree(full, ignore_errors=True)
-    os.makedirs(path, exist_ok=True)
+    if os.path.isdir(path) and os.listdir(path) and not os.path.exists(marker):
+        sys.exit(f'--sessions-dir {path} is not empty and was not made by the broker')
+    os.makedirs(path, mode=0o700, exist_ok=True)
     open(marker, 'a').close()
     return path
+
+
+def default_sessions_dir():
+    state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.join(state, 'jade-church', 'sessions')
 
 
 def main():
@@ -677,8 +936,9 @@ def main():
     p.add_argument('--slots', type=int, default=10, help='emulators running at the same time (default: %(default)s)')
     p.add_argument('--idle-timeout', type=int, default=60,
                    help='seconds without activity before an emulator is stopped (default: %(default)s)')
-    p.add_argument('--session-ttl', type=int, default=24 * 3600,
-                   help='seconds a stopped session (its storage and runs) is kept (default: %(default)s)')
+    p.add_argument('--session-ttl', type=int, default=30 * 24 * 3600,
+                   help='seconds an unused session (its storage, runs and log) is kept, also across '
+                        'restarts; 0 = for ever (default: %(default)s, 30 days)')
     p.add_argument('--bridge-host', default='127.0.0.1',
                    help='bind address of the slots\' TCP ports (default: %(default)s)')
     p.add_argument('--bridge-port', type=int, default=30121,
@@ -687,8 +947,9 @@ def main():
                    help='internal web port of slot 1 (loopback); the hub uses PORT+SLOTS (default: %(default)s)')
     p.add_argument('--internal-bridge-port', type=int, default=31121,
                    help='internal TCP port of slot 1\'s emulator (loopback) (default: %(default)s)')
-    p.add_argument('--sessions-dir', default=os.path.join(tempfile.gettempdir(), f'jade-church-sessions-{os.getuid()}'),
-                   help='where sessions keep their storage and runs; outside the project (default: %(default)s)')
+    p.add_argument('--sessions-dir', default=default_sessions_dir(),
+                   help='where sessions keep their storage, runs and log, kept across restarts; outside '
+                        'the project (default: %(default)s)')
     p.add_argument('--lib', default=default_lib, help='firmware for new sessions (default: %(default)s)')
     p.add_argument('--pinserver-port', type=int, default=8096,
                    help='the shared test pinserver; -1 = none (default: %(default)s)')
@@ -707,6 +968,7 @@ def main():
     args.sessions_dir = prepare_sessions_dir(args.sessions_dir)
 
     broker = Broker(args)
+    broker.restore_sessions()
     for slot in broker.slots:
         busy = [port for port in (slot.web_port, slot.bridge_port) if port > 0 and port_in_use(port)]
         if busy:

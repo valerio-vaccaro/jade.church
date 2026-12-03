@@ -310,6 +310,7 @@ main {
 }
 .session-bar[hidden] { display: none; }
 .session-tcp code { color: var(--text); cursor: copy; }
+.session-logs a { color: var(--text); }
 .session-countdown { font-variant-numeric: tabular-nums; }
 .session-countdown.soon { color: #e3b341; }
 .session-countdown.last { color: var(--danger); }
@@ -516,7 +517,18 @@ h2 .count { text-transform: none; letter-spacing: 0; font-weight: 400; }
 button.danger { border-color: #e5534b88; color: #ff8b84; }
 button.danger:hover:not(:disabled) { background: #e5534b22; border-color: var(--danger); }
 label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
+#tab-results .row > [hidden] { display: none !important; }   /* buttons and labels set their own display */
 #runs-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.emu-box { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-radius: 10px;
+           padding: 6px 10px 10px; }
+.emu-box.mine { border-color: #3fb6a866; }
+.emu-head { display: flex; gap: 8px; align-items: center; padding: 4px 2px 6px; border-bottom: 1px solid var(--border);
+            flex-wrap: wrap; }
+.emu-head .nm { font-family: var(--mono); font-size: 13px; font-weight: 600; }
+.emu-head .meta { color: var(--muted); font-size: 12px; }
+.emu-head .spacer { flex: 1; }
+.emu-you { background: var(--accent); color: var(--accent-ink); border-radius: 99px; padding: 0 7px;
+           font-size: 11px; font-weight: 600; }
 .suite-box { border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px 6px; }
 .suite-head, .run-row { display: flex; gap: 8px; align-items: baseline; padding: 6px 2px; flex-wrap: wrap; }
 .suite-head { border-bottom: 1px solid var(--border); font-weight: 600; cursor: pointer; border-radius: 6px; }

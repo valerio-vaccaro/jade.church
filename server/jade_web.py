@@ -259,6 +259,65 @@ class TcpBridge:
         self.bus.publish('activity', text=f'bridge client disconnected {peer}')
 
 
+# -- the log book as text (download, --log-file)
+LOG_FILE_MAX = 8 * 1024 * 1024
+LOG_SOURCES = {'fwlog': 'firmware', 'log': 'device', 'activity': 'jade-web'}
+
+
+def log_line(t, kind, text):
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + f'.{int(t % 1 * 1000):03d}'
+    return f'{stamp} [{LOG_SOURCES[kind]}] {text}'
+
+
+# -- run history on disk: one folder per run in runs_dir, holding run.json + screenshots.
+# Plain functions, so the session broker can show a stopped emulator's runs too.
+def run_dir(runs_dir, name):
+    """The folder of run `name`, or None when it is not a run folder directly in runs_dir."""
+    base = os.path.realpath(runs_dir)
+    full = os.path.realpath(os.path.join(base, name))
+    if os.sep in name or not full.startswith(base + os.sep) or not os.path.isdir(full):
+        return None
+    return full
+
+
+def list_runs(runs_dir):
+    """Every run's summary (run.json without its records and source), newest first."""
+    out = []
+    for name in os.listdir(runs_dir) if os.path.isdir(runs_dir) else []:
+        try:
+            with open(os.path.join(runs_dir, name, 'run.json'), encoding='utf-8') as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        rec.pop('records', None)
+        rec.pop('source', None)
+        out.append(rec)
+    out.sort(key=lambda r: r.get('started') or 0, reverse=True)
+    return out
+
+
+def get_run(runs_dir, name):
+    d = run_dir(runs_dir, name)
+    if d is None:
+        return None
+    with open(os.path.join(d, 'run.json'), encoding='utf-8') as f:
+        return json.load(f)
+
+
+def delete_runs(runs_dir, names, keep=None):
+    """Delete these runs; `keep` (the run in progress) and unknown names are skipped."""
+    import shutil
+    deleted, skipped = [], []
+    for name in names:
+        d = run_dir(runs_dir, name) if isinstance(name, str) else None
+        if d is None or not os.path.exists(os.path.join(d, 'run.json')) or name == keep:
+            skipped.append(name)
+        else:
+            shutil.rmtree(d)
+            deleted.append(name)
+    return deleted, skipped
+
+
 class App:
     def __init__(self, args):
         self.args = args
@@ -274,6 +333,7 @@ class App:
         self._reference = None
         # Log book: firmware output, device messages and activity, for download
         self.logbook = collections.deque(maxlen=50000)
+        self._log_file_lock = threading.Lock()  # --log-file: the log book on disk too (session broker)
         self.bus.on_publish = self._record_log
         self._flow_ids = 0
         self._flow_lock = threading.Lock()
@@ -324,7 +384,38 @@ class App:
     def _record_log(self, event):
         kind = event['type']
         if kind in ('log', 'fwlog', 'activity'):
-            self.logbook.append((event['t'], kind, str(event.get('text', '')).rstrip('\n')))
+            entry = (event['t'], kind, str(event.get('text', '')).rstrip('\n'))
+            self.logbook.append(entry)
+            if self.args.log_file:
+                self._append_log_file(log_line(*entry))
+
+    def _append_log_file(self, line):
+        """Keep the log book in --log-file as well, so it can be read after this process stops.
+        Past LOG_FILE_MAX bytes its older half is dropped."""
+        path = self.args.log_file
+        with self._log_file_lock:
+            try:
+                with open(path, 'a', encoding='utf-8') as f:
+                    f.write(line + '\n')
+                    size = f.tell()
+                if size > LOG_FILE_MAX:
+                    with open(path, 'rb') as f:
+                        f.seek(size - LOG_FILE_MAX // 2)
+                        keep = f.read()
+                    keep = keep[keep.find(b'\n') + 1:]
+                    with open(path, 'wb') as f:
+                        f.write(keep)
+            except OSError as e:
+                logger.debug('log file %s: %s', path, e)
+
+    def clear_logs(self):
+        self.logbook.clear()
+        if self.args.log_file:
+            with self._log_file_lock:
+                try:
+                    open(self.args.log_file, 'w').close()
+                except OSError:
+                    pass
 
     def firmware_log(self, line):
         """A line the firmware (or the process) printed: to the web UI as a 'fwlog' event."""
@@ -338,11 +429,7 @@ class App:
             f.firmware_error(line)                   # recognised as an error of the running flow
 
     def logs_text(self):
-        out = []
-        for t, kind, text in list(self.logbook):
-            stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) + f'.{int(t % 1 * 1000):03d}'
-            out.append(f'{stamp} [{ {"fwlog": "firmware", "log": "device", "activity": "jade-web"}[kind]}] {text}')
-        return '\n'.join(out) + '\n'
+        return ''.join(log_line(*entry) + '\n' for entry in list(self.logbook))
 
     def set_log_level(self, level):
         if level not in LOG_LEVELS:
@@ -618,36 +705,18 @@ class App:
 
     # -- run history (one folder per run in runs_dir, holding run.json + screenshots)
     def _run_dir(self, name):
-        base = os.path.realpath(self.args.runs_dir)
-        full = os.path.realpath(os.path.join(base, name))
-        if os.sep in name or not full.startswith(base + os.sep) or not os.path.isdir(full):
-            return None
-        return full
+        return run_dir(self.args.runs_dir, name)
 
     def list_runs(self):
-        out = []
-        base = self.args.runs_dir
-        for name in os.listdir(base) if os.path.isdir(base) else []:
-            path = os.path.join(base, name, 'run.json')
-            try:
-                with open(path, encoding='utf-8') as f:
-                    rec = json.load(f)
-            except (OSError, ValueError):
-                continue
-            rec.pop('records', None)
-            rec.pop('source', None)
-            if self.flow and self.flow.dir_name == name and self.flow.status == 'running':
-                rec.update(self.flow.summary())
-            out.append(rec)
-        out.sort(key=lambda r: r.get('started') or 0, reverse=True)
+        live = self.flow if self.flow and self.flow.status == 'running' else None
+        out = list_runs(self.args.runs_dir)
+        for rec in out:
+            if live and rec.get('dir') == live.dir_name:
+                rec.update(live.summary())
         return out
 
     def get_run(self, name):
-        d = self._run_dir(name)
-        if d is None:
-            return None
-        with open(os.path.join(d, 'run.json'), encoding='utf-8') as f:
-            return json.load(f)
+        return get_run(self.args.runs_dir, name)
 
     def status(self):
         """What is running now: the flow (with step progress) and the suite (with its queue)."""
@@ -684,17 +753,8 @@ class App:
         return self.start_flow(source, meta)
 
     def delete_runs(self, names):
-        import shutil
-        deleted, skipped = [], []
-        for name in names:
-            d = self._run_dir(name)
-            if d is None or not os.path.exists(os.path.join(d, 'run.json')):
-                skipped.append(name)
-            elif self.flow and self.flow.dir_name == name and self.flow.status == 'running':
-                skipped.append(name)            # never delete the run in progress
-            else:
-                shutil.rmtree(d)
-                deleted.append(name)
+        running = self.flow.dir_name if self.flow and self.flow.status == 'running' else None
+        deleted, skipped = delete_runs(self.args.runs_dir, names, keep=running)
         if deleted:
             self.bus.publish('runs', event='deleted', dirs=deleted)
         return deleted, skipped
@@ -1013,7 +1073,7 @@ def make_handler(app):
                         return self._send_json({'error': str(e)}, HTTPStatus.CONFLICT)
                     return self._send_json({'suite': suite['id'], 'total': suite['total']})
                 if path == '/api/logs/clear':
-                    app.logbook.clear()
+                    app.clear_logs()
                     return self._send_json({'ok': True})
                 if path == '/api/loglevel':
                     try:
@@ -1182,6 +1242,9 @@ def main():
                    help='persistent NVS storage file, "none" to keep nothing (default: %(default)s)')
     p.add_argument('--runs-dir', '--screenshots-dir', dest='runs_dir', default=os.path.join(ROOT, 'data', 'runs'),
                    help='flow run history: one folder per run with run.json + screenshots (default: %(default)s)')
+    p.add_argument('--log-file', default=None,
+                   help='also append the log (firmware, device messages, activity) to this file, kept '
+                        'when the server stops; the session broker sets it (default: none)')
     p.add_argument('--pinserver-port', '--test-pinserver-port', dest='pinserver_port', type=int, default=8096,
                    help='start the test pinserver (jade/pinserver with the test key, for the pinserver '
                         'test flows) on PINSERVER_HOST:PORT; -1 = do not start it (default: %(default)s)')

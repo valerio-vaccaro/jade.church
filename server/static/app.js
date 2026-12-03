@@ -25,6 +25,7 @@ document.addEventListener('click', (e) => {
 
 let session = null;      // the session broker's view of this visitor's emulator (null: no broker)
 
+const RUNS_OFFLINE = new Set(['/api/runs/export', '/api/runs/delete']);
 async function api(path, body, contentType = 'application/json') {
   const opts = body === undefined ? {} : {
     method: 'POST',
@@ -32,10 +33,12 @@ async function api(path, body, contentType = 'application/json') {
     body: contentType === 'application/json' ? JSON.stringify(body) : body,
   };
   // Behind the session broker an action may start a stopped emulator (it answers when it runs):
-  // show "starting" meanwhile instead of waiting for the next poll.
-  if (opts.method === 'POST' && session && session.state !== 'running') renderSession({ ...session, state: 'starting' });
+  // show "starting" meanwhile instead of waiting for the next poll. Run reports are read from
+  // disk while it is stopped, so exporting or deleting them does not start it.
+  const starts = opts.method === 'POST' && session && !RUNS_OFFLINE.has(path);
+  if (starts && session.state !== 'running') renderSession({ ...session, state: 'starting' });
   const res = await fetch(path, opts);
-  if (opts.method === 'POST' && session && (session.state !== 'running' || res.status === 503)) pollSession();
+  if (starts && (session.state !== 'running' || res.status === 503)) pollSession();
   const data = res.headers.get('Content-Type')?.includes('json') ? await res.json() : await res.arrayBuffer();
   if (!res.ok) throw Object.assign(new Error(data.error?.message || JSON.stringify(data.error || res.status)), { data });
   return data;
@@ -459,6 +462,7 @@ async function pollSession() {
   const before = session?.state;
   const tcpBefore = JSON.stringify(session?.tcp);
   session = s;
+  $('#runs-emulator').hidden = false;                   // behind the broker: other emulators' runs
   renderSession(s);
   if (JSON.stringify(s.tcp) !== tcpBefore) renderBridge();
   if (s.state === 'running' && before && before !== 'running') {
@@ -483,6 +487,17 @@ function renderSession(s) {
     code.title = `CBOR-RPC over TCP for jadepy and other tools: tcp:${s.tcp.host}:${s.tcp.port} (click to copy)`;
     code.onclick = () => navigator.clipboard?.writeText(`tcp:${s.tcp.host}:${s.tcp.port}`).then(() => log('[session] TCP address copied'));
     tcp.append('TCP ', code);
+  }
+  const logs = $('#session-logs');
+  logs.textContent = '';
+  if (s.logs_url) {
+    // this emulator's log (firmware, device messages, activity), readable by URL even when stopped
+    const url = new URL(s.logs_url, location.href).href;
+    const a = document.createElement('a');
+    a.href = url; a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = `log ${s.id}`;
+    a.title = `This emulator's messages as text, also when it is stopped:\n${url}\n(right click to copy the link)`;
+    logs.append(a);
   }
   const cd = $('#session-countdown');
   cd.className = 'session-countdown';
@@ -1374,6 +1389,12 @@ let runsCache = [], runsTimer = null, liveSuite = null;
 const runsSelected = new Set();
 const runsOpen = new Set();
 const suitesOpen = new Set();   // suite ids shown expanded (each suite is one line until clicked)
+// Behind the session broker the list can show another emulator's runs, or every emulator's
+// grouped by emulator id (read only: only your own runs can be deleted or run again).
+let runsEmulator = '';           // '' your emulator · 'all' · another emulator's id
+let runsOthers = [];             // other emulators shown: [{id, slot, state, count, runs}]
+const runKey = (r) => (r.emu ? `${r.emu}/${r.dir}` : r.dir);
+const emuQuery = (emu) => (emu ? `?emulator=${encodeURIComponent(emu)}` : '');
 
 function runsChanged() {
   // debounce: suites emit many events; only refresh when the tab is visible
@@ -1396,8 +1417,17 @@ const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString() : '';
 const ICON = { running: '▶', passed: '✓', failed: '✗', stopped: '■', cancelled: '⊘' };
 
 async function loadRuns() {
+  $('#runs-emulator').hidden = !session;
+  if (!session && runsEmulator) runsEmulator = '';
+  const others = runsEmulator ? loadOtherRuns() : null;
+  if (runsEmulator && runsEmulator !== 'all') {     // another emulator only
+    await others;
+    renderRuns();
+    return;
+  }
   let data;
   try { data = await api('/api/runs'); } catch (e) { $('#runs-list').textContent = e.message; return; }
+  await others;
   runsCache = data.runs;
   runsBusy = !!data.busy;
   if (data.suite) {
@@ -1420,9 +1450,55 @@ async function loadRuns() {
   updateRunsBadge();
 }
 
+// Other emulators' runs (?emulator=all or =<id>), each run tagged with its emulator id
+async function loadOtherRuns() {
+  try {
+    const data = await api(`/api/runs${emuQuery(runsEmulator)}`);
+    const emus = runsEmulator === 'all' ? data.emulators.filter((e) => !e.you)
+      : [{ ...data.emulator, runs: data.runs }];
+    runsOthers = emus.map((e) => ({ ...e, runs: e.runs.map((r) => ({ ...r, emu: e.id })) }));
+    if (runsEmulator === 'all') fillEmulatorSelect(data.emulators);
+  } catch (e) {
+    runsOthers = [];
+    log(`[results] ${e.message}`);
+  }
+}
+
+// The emulator picker: yours, all, then every other emulator that has runs
+function fillEmulatorSelect(emus) {
+  const sel = $('#runs-emulator');
+  const mine = session?.id ? ` (${session.id})` : '';
+  sel.replaceChildren(new Option(`my emulator${mine}`, ''), new Option('all emulators', 'all'));
+  for (const e of emus) {
+    if (e.you) continue;
+    sel.add(new Option(`emulator ${e.id}${e.slot ? ` · slot ${e.slot}` : ''} · ${e.count} run${e.count === 1 ? '' : 's'}`, e.id));
+  }
+  if (runsEmulator && ![...sel.options].some((o) => o.value === runsEmulator)) {
+    sel.add(new Option(`emulator ${runsEmulator} · gone`, runsEmulator));
+  }
+  sel.value = runsEmulator;
+}
+async function refreshEmulatorSelect() {
+  try { fillEmulatorSelect((await api('/api/runs?emulator=all')).emulators); } catch { /* keep the old list */ }
+}
+
+function emulatorHead(e, mine, count) {
+  const head = el('div', 'emu-head');
+  const exp = el('button', 'small-btn', 'Export'); exp.type = 'button';
+  exp.title = `Download every run of this emulator as a zipped HTML report`;
+  exp.disabled = !count;
+  exp.onclick = () => exportRuns([], true, mine ? '' : e.id);
+  head.append(...[el('span', 'nm', `emulator ${e.id || '?'}`),
+    mine ? el('span', 'emu-you', 'you') : null,
+    el('span', 'meta', [e.slot ? `slot ${e.slot}` : null, e.state, `${count} run${count === 1 ? '' : 's'}`]
+      .filter(Boolean).join(' · ')),
+    el('span', 'spacer'), exp].filter(Boolean));
+  return head;
+}
+
 function renderRuns() {
   const filter = $('#runs-filter').value;
-  const allRuns = [...runsCache];
+  const allRuns = runsEmulator && runsEmulator !== 'all' ? [] : [...runsCache];
   if (liveSuite) {
     const suiteLabel = (file) => liveSuite.name === 'all flows' || file.startsWith(`${liveSuite.name}/`)
       ? file : `${liveSuite.name}/${file}`;
@@ -1442,10 +1518,17 @@ function renderRuns() {
       if (!cancelled.has(suiteLabel(file))) addPlaceholder(file, 'pending', (liveSuite.index || 0) + i + 1);
     });
   }
+  // sections: your runs (unless another emulator is picked), then the other emulators'
+  const sections = [];
+  if (!runsEmulator || runsEmulator === 'all') {
+    sections.push({ emu: { id: session?.id, slot: session?.slot, state: session?.state }, mine: true, runs: allRuns });
+  }
+  for (const e of runsEmulator ? runsOthers : []) sections.push({ emu: e, mine: false, runs: e.runs });
+  const everyRun = sections.flatMap((x) => x.runs);
   const firmwareFilter = $('#runs-firmware-filter');
   const chosenFirmware = firmwareFilter.value;
   const firmwareKeys = new Map();
-  for (const r of allRuns) {
+  for (const r of everyRun) {
     if (!r.firmware) continue;
     const key = firmwareKey(r.firmware);
     if (!firmwareKeys.has(key)) firmwareKeys.set(key, fwShort(r.firmware) || r.firmware.file || 'Unknown firmware');
@@ -1455,30 +1538,50 @@ function renderRuns() {
     firmwareFilter.add(new Option(label, key));
   }
   firmwareFilter.value = firmwareKeys.has(chosenFirmware) ? chosenFirmware : '';
-  const runs = allRuns.filter((r) =>
+  const matches = (r) =>
     (!filter || (filter === 'fwerrors' ? r.firmware_errors > 0 : r.status === filter)) &&
-    (!firmwareFilter.value || firmwareKey(r.firmware) === firmwareFilter.value));
-  const total = allRuns.length;
-  const n = (st) => allRuns.filter((r) => r.status === st).length;
+    (!firmwareFilter.value || firmwareKey(r.firmware) === firmwareFilter.value);
+  const total = everyRun.length;
+  const n = (st) => everyRun.filter((r) => r.status === st).length;
+  const emus = sections.length > 1 ? ` · ${sections.length} emulators` : '';
   $('#runs-summary').textContent = total
     ? `${total} run(s) · ${n('passed')} passed · ${n('failed')} failed` +
-      (n('cancelled') ? ` · ${n('cancelled')} cancelled` : '') + (n('stopped') ? ` · ${n('stopped')} stopped` : '')
+      (n('cancelled') ? ` · ${n('cancelled')} cancelled` : '') + (n('stopped') ? ` · ${n('stopped')} stopped` : '') + emus
     : '';
   const list = $('#runs-list');
   list.textContent = '';
-  if (!runs.length) {
-    list.append(el('div', 'ref-empty', total ? 'No run matches the filter.' : 'No runs yet — run a flow or "Run all flows".'));
-    updateSelectionUi();
-    return;
+  const empty = total ? 'No run matches the filter.'
+    : runsEmulator === 'all' ? 'No emulator has runs yet.'
+      : runsEmulator ? 'This emulator has no runs.' : 'No runs yet — run a flow or "Run all flows".';
+  if (!runsEmulator) {                   // your emulator only: as before, no emulator headings
+    const runs = allRuns.filter(matches);
+    if (runs.length) appendRunGroups(list, runs); else list.append(el('div', 'ref-empty', empty));
+  } else {
+    let shown = 0;
+    for (const x of sections) {
+      const runs = x.runs.filter(matches);
+      if (!runs.length && !x.mine && runsEmulator === 'all') continue;
+      const box = el('div', `emu-box${x.mine ? ' mine' : ''}`);
+      box.append(emulatorHead(x.emu, x.mine, x.runs.filter((r) => !r.synthetic).length));
+      if (runs.length) appendRunGroups(box, runs);
+      else box.append(el('div', 'ref-empty', x.runs.length ? 'No run matches the filter.' : 'No runs yet.'));
+      list.append(box);
+      shown += runs.length;
+    }
+    if (!sections.length || (!shown && !total)) list.replaceChildren(el('div', 'ref-empty', empty));
   }
-  // Keep every run and pending flow for a suite together.
+  updateSelectionUi();
+}
+
+// Runs (all of one emulator), with every run and pending flow of a suite kept together
+function appendRunGroups(list, runs) {
   const groups = [];
   const bySuite = new Map();
   for (const r of runs) {
-    const sid = r.suite?.id;
+    const sid = r.suite?.id ? `${r.emu || ''}:${r.suite.id}` : null;
     if (sid && bySuite.has(sid)) bySuite.get(sid).runs.push(r);
     else {
-      const group = { suite: sid, name: r.suite?.name, runs: [r] };
+      const group = { suite: sid, name: r.suite?.name, runs: [r], foreign: !!r.emu };
       groups.push(group);
       if (sid) bySuite.set(sid, group);
     }
@@ -1489,7 +1592,8 @@ function renderRuns() {
     const head = el('div', 'suite-head');
     const cb = el('input'); cb.type = 'checkbox';
     cb.title = 'select every run of this suite';
-    const selectable = g.runs.filter((r) => !r.synthetic);
+    const selectable = g.foreign ? [] : g.runs.filter((r) => !r.synthetic);
+    if (g.foreign) cb.style.visibility = 'hidden';
     cb.checked = selectable.length > 0 && selectable.every((r) => runsSelected.has(r.dir));
     cb.disabled = selectable.length === 0;
     cb.onchange = () => { for (const r of selectable) cb.checked ? runsSelected.add(r.dir) : runsSelected.delete(r.dir); renderRuns(); };
@@ -1519,7 +1623,6 @@ function renderRuns() {
     } else box.classList.add('collapsed');
     list.append(box);
   }
-  updateSelectionUi();
 }
 
 // The emulated firmware a run used, short: "Jade v2 1.0.41-220-ga59d14c2" (+ "CI")
@@ -1540,7 +1643,8 @@ function runRow(r) {
   const row = el('div', 'run-row');
   const cb = el('input'); cb.type = 'checkbox';
   cb.checked = runsSelected.has(r.dir);
-  cb.disabled = r.status === 'running';
+  cb.disabled = r.status === 'running' || !!r.emu;
+  if (r.emu) { cb.style.visibility = 'hidden'; cb.tabIndex = -1; }   // others' runs: read only
   cb.onclick = (e) => e.stopPropagation();
   cb.onchange = () => { cb.checked ? runsSelected.add(r.dir) : runsSelected.delete(r.dir); updateSelectionUi(); };
   const steps = r.steps || {};
@@ -1557,14 +1661,15 @@ function runRow(r) {
     w.title = 'The firmware logged errors while this flow ran (open the run to see them under their steps)';
     row.append(w);
   }
-  row.append(rerunButton(r, 'small-btn rerun', '↻'));
+  if (!r.emu) row.append(rerunButton(r, 'small-btn rerun', '↻'));
   if (r.error) row.append(el('span', 'err', r.error));
+  const key = runKey(r);
   row.onclick = () => {
-    runsOpen.has(r.dir) ? runsOpen.delete(r.dir) : runsOpen.add(r.dir);
+    runsOpen.has(key) ? runsOpen.delete(key) : runsOpen.add(key);
     toggleDetail(wrap, r);
   };
   wrap.append(row);
-  if (runsOpen.has(r.dir)) toggleDetail(wrap, r, true);
+  if (runsOpen.has(key)) toggleDetail(wrap, r, true);
   return wrap;
 }
 
@@ -1613,7 +1718,8 @@ async function toggleDetail(wrap, r, forceOpen) {
   const det = el('div', 'run-detail', 'loading…');
   wrap.append(det);
   let rec;
-  try { rec = await api(`/api/runs/${encodeURIComponent(r.dir)}`); }
+  const q = emuQuery(r.emu);
+  try { rec = await api(`/api/runs/${encodeURIComponent(r.dir)}${q}`); }
   catch (e) { det.textContent = e.message; return; }
   det.textContent = '';
   const acts = el('div', 'acts');
@@ -1624,8 +1730,9 @@ async function toggleDetail(wrap, r, forceOpen) {
   del.onclick = () => deleteRuns([r.dir]);
   const exp = el('button', null, 'Export HTML'); exp.type = 'button';
   exp.title = 'Download this run as a zipped HTML report with its screenshots';
-  exp.onclick = () => exportRuns([r.dir]);
-  acts.append(rerunButton(r, 'primary', '↻ Run again'), open, exp, del, el('span', 'muted small', ` ${r.dir}`));
+  exp.onclick = () => exportRuns([r.dir], false, r.emu);
+  if (r.emu) acts.append(open, exp, el('span', 'muted small', ` emulator ${r.emu} · ${r.dir} · read only`));
+  else acts.append(rerunButton(r, 'primary', '↻ Run again'), open, exp, del, el('span', 'muted small', ` ${r.dir}`));
   det.append(acts);
   if (rec.firmware) {
     det.append(el('div', 'muted small run-fw', `Firmware: ${rec.firmware.label || rec.firmware.file} — ${rec.firmware.file}`));
@@ -1633,7 +1740,7 @@ async function toggleDetail(wrap, r, forceOpen) {
   const shotsBox = (paths) => {
     const g = el('div', 'gallery step-shots');
     for (const p of paths) {
-      const a = el('a', 'image-preview-link'); a.href = `/screenshots/${encodeURI(p)}`; a.title = p;
+      const a = el('a', 'image-preview-link'); a.href = `/screenshots/${encodeURI(p)}${q}`; a.title = p;
       const img = el('img'); img.src = a.href; img.alt = p; img.loading = 'lazy';
       a.append(img, el('span', null, p.split('/').pop()));
       g.append(a);
@@ -1701,6 +1808,14 @@ function updateSelectionUi() {
   all.checked = deletable.length > 0 && deletable.every((r) => runsSelected.has(r.dir));
   all.indeterminate = !all.checked && runsSelected.size > 0;
   $('#runs-delete-all').disabled = deletable.length === 0;
+  // another emulator's runs are read only; with every emulator, "all" buttons would be ambiguous
+  const foreign = !!runsEmulator && runsEmulator !== 'all';
+  for (const id of ['#runs-delete-selected', '#runs-export-selected']) $(id).hidden = foreign;
+  all.parentElement.hidden = foreign;
+  $('#runs-delete-all').hidden = !!runsEmulator;
+  $('#runs-export-all').disabled = !(runsEmulator ? runsOthers.some((e) => e.runs.length) || runsCache.length : runsCache.length);
+  $('#runs-export-all').title = runsEmulator === 'all' ? 'Download the runs of every emulator as one zipped HTML report, grouped by emulator'
+    : 'Download every run as a zipped HTML report with their screenshots';
 }
 
 async function deleteRuns(dirs, all = false) {
@@ -1715,11 +1830,12 @@ async function deleteRuns(dirs, all = false) {
 }
 
 // Zipped HTML report (index.html + screenshots + run.json per run), built by the server
-async function exportRuns(dirs, all = false) {
-  const what = all ? 'all runs' : `${dirs.length} run(s)`;
+async function exportRuns(dirs, all = false, emu = '') {
+  const what = (all ? 'all runs' : `${dirs.length} run(s)`) +
+    (emu === 'all' ? ' of every emulator' : emu ? ` of emulator ${emu}` : '');
   log(`[results] exporting ${what}…`);
   try {
-    const res = await fetch('/api/runs/export', {
+    const res = await fetch(`/api/runs/export${emuQuery(emu)}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(all ? { all: true } : { dirs }),
     });
@@ -1734,7 +1850,10 @@ async function exportRuns(dirs, all = false) {
 }
 
 $('#runs-export-selected').onclick = () => exportRuns([...runsSelected]);
-$('#runs-export-all').onclick = () => exportRuns([], true);
+$('#runs-export-all').onclick = () => exportRuns([], true, runsEmulator);
+$('#runs-emulator').onchange = (e) => { runsEmulator = e.target.value; loadRuns(); };
+$('#runs-emulator').onfocus = refreshEmulatorSelect;
+$('#runs-emulator').onpointerdown = refreshEmulatorSelect;
 $('#runs-refresh').onclick = loadRuns;
 $('#runs-filter').onchange = renderRuns;
 $('#runs-firmware-filter').onchange = renderRuns;

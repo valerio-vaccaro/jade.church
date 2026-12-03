@@ -108,7 +108,8 @@ def start_instance(port, bridge_port, nvs_file, runs_dir, lib, log_path, args, m
            '--bridge-host', '127.0.0.1', '--bridge-port', str(bridge_port),
            '--nvs-file', nvs_file, '--runs-dir', runs_dir, '--lib', lib,
            '--pinserver-port', str(args.pinserver_port), '--pinserver-host', args.pinserver_host,
-           '--log-level', args.log_level] + (['--log-file', messages] if messages else [])
+           '--log-level', args.log_level] + (['--log-file', messages] if messages else []) \
+        + (['--disable', ','.join(sorted(args.disabled))] if args.disabled else [])
     with open(log_path, 'ab') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 cwd=jade_web.ROOT, start_new_session=True)
@@ -954,10 +955,16 @@ def main():
     p.add_argument('--pinserver-port', type=int, default=8096,
                    help='the shared test pinserver; -1 = none (default: %(default)s)')
     p.add_argument('--pinserver-host', default='127.0.0.1', help='its bind address (default: %(default)s)')
+    p.add_argument('--disable', action='append', default=[], metavar='FEATURE[,FEATURE]',
+                   help=f'turn off parts of the site on every emulator and the hub: '
+                        f'{", ".join(jade_web.FEATURES)}; pinserver also means no test pinserver')
     p.add_argument('--log-level', default='WARNING', choices=list(jade_web.LOG_LEVELS),
                    help='firmware log verbosity (default: %(default)s)')
     p.add_argument('-v', '--verbose', action='store_true', help='verbose logging')
     args = p.parse_args()
+    args.disabled = jade_web.parse_disabled(args.disable)
+    if 'pinserver' in args.disabled:
+        args.pinserver_port = -1
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     if not args.lib or not os.path.isfile(args.lib):

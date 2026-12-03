@@ -518,6 +518,7 @@ component registry.
 ./run.sh --port 9000 --bridge-port 30121 --log-level INFO
 ./run.sh --nvs-file none           # don't persist storage
 ./run.sh --bridge-port -1          # no TCP port
+./run.sh --disable pinserver,screen-designer   # turn off parts of the site (also with --broker)
 ./run.sh --lib firmware/libjade-…-jade_v1.so            # run a specific firmware binary
 scripts/build_libjade.sh --display v1 --ci --type Release   # build a variant (needs ESP-IDF)
 scripts/build_libjade.sh --list                         # the binaries in firmware/
@@ -530,6 +531,15 @@ on the emulated screen.
 Firmware log output (`--log-level`, also changeable in the Activity box) is shown in
 the Activity box and printed to the server's terminal. `--no-capture-logs` keeps it in
 the terminal only. `GET /api/logs` downloads the whole log as text.
+
+`--disable FEATURE` turns off optional parts of the site, each on its own: `pinserver`,
+`font-designer`, `logo-designer`, `screen-designer` (repeat the option or separate them with
+commas). A disabled feature's page, script and API answer 404, and its links disappear from the
+navigation of every page and from `sitemap.xml`. `pinserver` also means no test pinserver is
+started (as `--pinserver-port -1`), so the `93-pinserver` flows cannot reach one. The screen
+designer reads the font and logo lists, so `/api/fonts` and `/api/logos` stay available while it
+is on. With `--broker` the option applies to every emulator and the hub; `GET /api/info` lists
+what is disabled.
 
 ### Using the TCP port
 

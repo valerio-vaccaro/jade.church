@@ -49,6 +49,54 @@ LOGOS_DIR = os.path.join(JADE_DIR, 'logo')            # compressed firmware logo
 BUTTON_EVENTS_H = os.path.join(JADE_DIR, 'main', 'button_events.h')  # BTN_ ids, offered by the screen designer
 CAMERA_FRAME_SIZE = 320 * 240  # CAMERA_IMAGE_WIDTH x CAMERA_IMAGE_HEIGHT, 8-bit grayscale
 MAX_BODY = 4 * 1024 * 1024
+# Optional parts of the site, turned off with --disable: their pages, scripts and API answer 404
+# and their links are taken out of the served pages and the sitemap. The screen designer also
+# uses the font and logo APIs, so those stay while it is on.
+FEATURES = {
+    'pinserver': {'pages': ('/pinserver.html', '/pinserver.js'), 'api': ('/api/pinserver',)},
+    'font-designer': {'pages': ('/font-designer.html', '/font-designer.js'), 'api': ('/api/fonts',)},
+    'logo-designer': {'pages': ('/logo-designer.html', '/logo-designer.js', '/logo-viewer.html'),
+                      'api': ('/api/logos',)},
+    'screen-designer': {'pages': ('/screen-designer.html', '/screen-designer.js'),
+                        'api': ('/api/fonts', '/api/logos', '/api/button-events')},
+}
+
+
+def parse_disabled(values):
+    """--disable values (repeated and/or comma separated) -> a set of FEATURES names."""
+    out = set()
+    for v in values or []:
+        for name in filter(None, (x.strip() for x in v.split(','))):
+            if name not in FEATURES:
+                raise SystemExit(f'--disable: unknown feature {name!r} (one of: {", ".join(FEATURES)})')
+            out.add(name)
+    return out
+
+
+def feature_blocked(path, disabled):
+    """Whether `path` belongs only to disabled features."""
+    if not disabled:
+        return False
+    if any(path in FEATURES[f]['pages'] for f in disabled):
+        return True
+    owners = [f for f, spec in FEATURES.items()
+              if any(path == p or path.startswith(p + '/') for p in spec['api'])]
+    return bool(owners) and all(f in disabled for f in owners)
+
+
+def strip_disabled_links(body, disabled):
+    """Served HTML/sitemap without links to disabled pages: a link alone on its line goes with
+    its line, a link inside text is left as its text, a sitemap <url> entry is dropped."""
+    if not disabled:
+        return body
+    for f in disabled:
+        page = re.escape(FEATURES[f]['pages'][0].encode())
+        body = re.sub(rb'\n[ \t]*<a href="' + page + rb'"[^>]*>[^<]*</a>[ \t]*(?=\n)', b'', body)
+        body = re.sub(rb'<a href="' + page + rb'"[^>]*>([^<]*)</a>', rb'\1', body)
+        body = re.sub(rb'\n[ \t]*<url>\s*<loc>[^<]*' + page + rb'</loc>.*?</url>', b'', body, flags=re.S)
+    return body
+
+
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
                 '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
@@ -941,6 +989,8 @@ def make_handler(app):
             if not self._check_origin():
                 return
             path = urlsplit(self.path).path
+            if feature_blocked(path, app.args.disabled):
+                return self._not_found(path)
             if path == '/api/events':
                 return self._sse()
             if path == '/api/info':
@@ -951,6 +1001,7 @@ def make_handler(app):
                     'nvs_file': app.args.nvs_file, 'lib': app.args.lib,
                     'log_level': app.args.log_level, 'runs_dir': app.args.runs_dir,
                     'test_pinserver': getattr(app.args, 'test_pinserver', None),
+                    'disabled': sorted(app.args.disabled),
                     'web': f'{app.args.host}:{app.args.port}', **app.build_info()})
             if path == '/api/frame':
                 seq, frame = app.jade.get_frame()
@@ -1027,6 +1078,8 @@ def make_handler(app):
             if not self._check_origin():
                 return
             path = urlsplit(self.path).path
+            if feature_blocked(path, app.args.disabled):
+                return self._not_found(path)
             try:
                 if path == '/api/input':
                     app.jade.send_input(json.loads(self._body())['event'])
@@ -1178,16 +1231,23 @@ def make_handler(app):
                 return self._send(HTTPStatus.MOVED_PERMANENTLY, b'', 'text/plain', {'Location': '/logo-designer.html'})
             full = os.path.realpath(os.path.join(WEB_DIR, path.lstrip('/')))
             if not full.startswith(WEB_DIR + os.sep) or not os.path.isfile(full):
-                # a page for people and crawlers (status 404, so it is never indexed)
-                page = os.path.join(WEB_DIR, '404.html')
-                if not path.startswith('/api/') and os.path.isfile(page):
-                    with open(page, 'rb') as f:
-                        return self._send(HTTPStatus.NOT_FOUND, f.read(), STATIC_TYPES['.html'])
-                return self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+                return self._not_found(path)
             with open(full, 'rb') as f:
                 body = f.read()
-            ctype = STATIC_TYPES.get(os.path.splitext(full)[1], 'application/octet-stream')
+            ext = os.path.splitext(full)[1]
+            if ext in ('.html', '.xml'):
+                body = strip_disabled_links(body, app.args.disabled)
+            ctype = STATIC_TYPES.get(ext, 'application/octet-stream')
             self._send(HTTPStatus.OK, body, ctype)
+
+        def _not_found(self, path):
+            # a page for people and crawlers (status 404, so it is never indexed)
+            page = os.path.join(WEB_DIR, '404.html')
+            if not path.startswith('/api/') and os.path.isfile(page):
+                with open(page, 'rb') as f:
+                    body = strip_disabled_links(f.read(), app.args.disabled)
+                return self._send(HTTPStatus.NOT_FOUND, body, STATIC_TYPES['.html'])
+            return self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
 
         def _sse(self):
             self.send_response(HTTPStatus.OK)
@@ -1253,12 +1313,18 @@ def main():
                         'the public *test* key: never for real funds. The 93-pinserver flows use '
                         'http://127.0.0.1:PORT, so keep loopback reachable (127.0.0.1 or 0.0.0.0) '
                         '(default: %(default)s)')
+    p.add_argument('--disable', action='append', default=[], metavar='FEATURE[,FEATURE]',
+                   help=f'turn off parts of the site (pages, API and links): {", ".join(FEATURES)}; '
+                        'pinserver also means no test pinserver is started. Repeat or comma-separate')
     p.add_argument('--no-capture-logs', action='store_true',
                    help="don't show the firmware's log output in the web UI (terminal only)")
     p.add_argument('--log-level', default='WARNING', choices=list(LOG_LEVELS),
                    help='firmware log verbosity (default: %(default)s)')
     p.add_argument('-v', '--verbose', action='store_true', help='verbose server logging')
     args = p.parse_args()
+    args.disabled = parse_disabled(args.disable)
+    if 'pinserver' in args.disabled:
+        args.pinserver_port = -1
     remember_firmware(args.lib)
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
